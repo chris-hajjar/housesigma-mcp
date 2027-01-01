@@ -6,6 +6,7 @@
 //   search_listings  map search: rent / sale / sold / leased / delisted / precon, every app filter, csv:true
 //   lookup_filters   filter vocabulary
 //   get_listing      detail + listing history + estimate + facts (+ rooms, schools, stats, photos, popularity)
+//   get_listings     short rows for up to 30 ids
 //   get_photos       photo URLs, optional download
 //   get_comparables  nearby rent / sale / sold with chart
 //   market_stats     trend / rent_ratio / price_growth / demographic

@@ -106,6 +106,28 @@ function normRow(r) {
   };
 }
 
+/**
+ * One listing's basics from the unencrypted /nearby endpoint, for when the encrypted ones are down.
+ * No description, history or estimate. Returns a normRow-shaped row, or { id, hidden: true } if HouseSigma masks it.
+ */
+async function fetchBasic(api, id) {
+  const d = await api.post('/listing/nearby/rent', { id_listing: id });
+  const h = d.house;
+  if (!h?.id_listing) return { id, error: 'not found' };
+  if (/sign-?in required/i.test(`${h.address} ${h.price}`)) return { id, status: h.list_status?.text, days_on_market: h.list_days, lat: h.map?.lat, lon: h.map?.lon, hidden: true, url: listingUrl(h) };
+  const row = normRow(h);
+  row.listed = row.listed || (h.text?.list_date_short?.match(/\d{4}-\d\d-\d\d/) || [null])[0];
+  row.parking_note = h.parking?.text && h.parking.text !== '-' ? h.parking.text : undefined;
+  return row;
+}
+
+/** fetchBasic for several ids, one call each. */
+async function fetchBasicMany(api, ids) {
+  const rows = [];
+  for (const id of ids) rows.push(await fetchBasic(api, id));
+  return rows;
+}
+
 /** The "+1" (den) part of a beds string like "1+1". */
 const hasDen = row => /\+\s*[1-9]/.test(String(row.beds ?? ''));
 
@@ -128,4 +150,4 @@ function maybeCsv(result, rows, params, tool, slug) {
   return { ...result, csv: writeCsv(rows, tool, slug).path };
 }
 
-module.exports = { json, jsonError, withApi, normRow, listingUrl, num, clean, gated, maybeCsv, compact, passesFilters, hasDen };
+module.exports = { fetchBasic, fetchBasicMany, json, jsonError, withApi, normRow, listingUrl, num, clean, gated, maybeCsv, compact, passesFilters, hasDen };

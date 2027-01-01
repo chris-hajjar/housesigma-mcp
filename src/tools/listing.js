@@ -5,7 +5,8 @@ const path = require('path');
 const { z } = require('zod');
 const { paths, defaults } = require('../config');
 const { listings } = require('../store');
-const { withApi, normRow, listingUrl, num, clean, maybeCsv } = require('./util');
+const { withApi, normRow, listingUrl, num, clean, maybeCsv, fetchBasic, fetchBasicMany } = require('./util');
+const { isOutage } = require('../hs/client');
 
 function parseId(id) {
   const s = String(id).trim();
@@ -90,11 +91,43 @@ function register(server) {
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, async (p) => withApi(async api => {
     const include = new Set(p.include || ['history', 'estimate']);
-    const { detail, cached_at } = await fetchDetail(api, parseId(p.id), p.fresh);
+    const pid = parseId(p.id);
+    let got;
+    try { got = await fetchDetail(api, pid, p.fresh); }
+    catch (e) {
+      if (!isOutage(e) || typeof pid !== 'string') throw e;
+      const listing = await fetchBasic(api, pid);
+      const pics = await api.post('/listing/info/photos', { id_listing: pid }).catch(() => null);
+      listing.photos = pics?.picture?.photo_list?.length;
+      listing.brokerage = pics?.brokerage;
+      if (include.has('photos')) listing.photo_urls = pics?.picture?.photo_list;
+      return { listing, partial: true, note: "HouseSigma's detail endpoint is failing, so this is the basics only: no description, history or estimate." };
+    }
+    const { detail, cached_at } = got;
     const out = flatten(detail, include);
     if (include.has('popularity')) out.popularity = await api.post('/listing/info/popularity', { id_listing: out.listing.id_listing }).catch(e => ({ error: e.message }));
     if (cached_at) out.cached = cached_at.slice(0, 16).replace('T', ' ');
     return maybeCsv(out, out.history || [], p, 'get_listing', out.listing.mls || out.listing.id);
+  }));
+
+  server.registerTool('get_listings', {
+    title: 'Get several listings',
+    description: 'Short rows for up to 30 listings at once by id or URL: address, price, beds, size, parking, status, days listed. Use get_listing for one listing in full.',
+    inputSchema: { ids: z.array(z.string()).min(1).max(30).describe('id_listing values or listing URLs that contain id_listing.'), csv: z.boolean().optional() },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async (p) => withApi(async api => {
+    const ids = Array.from(new Set(p.ids.map(parseId)));
+    if (ids.some(i => typeof i !== 'string')) throw new Error('Each entry needs an id_listing (or a URL that contains one).');
+    let rows, note;
+    try { rows = ((await api.post('/listing/preview/many', { id_listing: ids })).houseList || []).map(normRow); }
+    catch (e) {
+      if (!isOutage(e)) throw e;
+      rows = await fetchBasicMany(api, ids);
+      note = "HouseSigma's batch endpoint is failing, so each listing was looked up on its own (basics only).";
+    }
+    const have = new Set(rows.map(r => r.id));
+    const missing = ids.filter(i => !have.has(i));
+    return maybeCsv({ listings: rows, missing: missing.length ? missing : undefined, note }, rows, p, 'get_listings', `${rows.length}-listings`);
   }));
 
   server.registerTool('get_photos', {

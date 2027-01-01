@@ -56,6 +56,7 @@ lasts 7 days and is refreshed automatically. If Google refuses the automated win
 | `pulls` | read | Progress of background pulls (`search_listings all:true`): rows written, ETA, CSV path; cancel. |
 | `lookup_filters` | read | House type codes, statuses, days buckets. |
 | `get_listing` | read | Detail + listing history + estimate + facts (+ rooms, schools, stats, photos, popularity, raw). 24h cache. |
+| `get_listings` | read | Short rows for up to 30 listings at once, by id or URL. Falls back to one basic lookup each if the batch endpoint is failing. |
 | `get_photos` | read | Photo URLs; `download:true` saves to `data/photos/<id>/`. |
 | `get_comparables` | read | Nearby rent / sale / sold with chart. |
 | `market_stats` | read | trend (summary + monthly chart), rent_ratio, price_growth, demographic. |

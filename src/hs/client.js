@@ -107,6 +107,15 @@ async function rawPost(path, body = {}, auth = null) {
   return env;
 }
 
+// Encrypted endpoints answer a bare "Server error" (not 940) when our key or app version is out of date.
+// Renew both and retry once, at most every 10 minutes so a real outage is not hammered.
+const RENEW_COOLDOWN_MS = 10 * 60 * 1000;
+let renewedAt = 0;
+const isServerError = env => env.error?.code === CODES.SERVER_ERROR || /server error/i.test(env.error?.message || '');
+async function usesEncryption(path, auth) {
+  return auth?.secret?.is_encrypted === 1 && (await getBundle()).encryptPaths.includes(path);
+}
+
 /**
  * post() with envelope checking. Throws HsError with the server's own error.message and code.
  * `authProvider` = { get(): auth, refreshSecret(): Promise<auth>, invalidate(): void }
@@ -120,16 +129,24 @@ async function post(path, body, authProvider, { retry = true } = {}) {
       if (code === CODES.SECRET_KEY_INVALID && retry && authProvider?.refreshSecret) {
         await authProvider.refreshSecret();
         env = await rawPost(path, body, await authProvider.get());
+      } else if (retry && authProvider?.refreshSecret && isServerError(env) && Date.now() - renewedAt > RENEW_COOLDOWN_MS && await usesEncryption(path, auth)) {
+        renewedAt = Date.now();
+        await getBundle({ force: true });
+        await authProvider.refreshSecret();
+        env = await rawPost(path, body, await authProvider.get());
       } else if ([CODES.ACCESS_TOKEN_INVALID, CODES.LOGIN_REQUIRED, CODES.AUTH_TOKEN_INVALID].includes(code)) {
         authProvider?.invalidate?.();
         throw new HsError(`${env.error?.message || 'session invalid'} (code ${code}). Run the login tool.`, { code, path, data: env.data });
       }
     }
     if (!env.status) {
-      throw new HsError(env.error?.message || 'request failed', { code: env.error?.code, path, data: env.data });
+      throw new HsError(`${env.error?.message || 'request failed'} (code ${env.error?.code ?? '?'}, ${path})`, { code: env.error?.code, path, data: env.data });
     }
     return env.data;
   });
 }
 
-module.exports = { post, rawPost, HsError, CODES };
+/** True when HouseSigma itself failed the call (as opposed to sign-in, guard or bad input): a fallback is worth trying. */
+const isOutage = e => e instanceof HsError && /server error/i.test(e.message);
+
+module.exports = { post, rawPost, HsError, CODES, isOutage };

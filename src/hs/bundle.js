@@ -4,7 +4,8 @@
 const fs = require('fs');
 const { paths, defaults } = require('../config');
 
-let mem = null;
+let mem = null, memAt = 0;
+const STALE_RETRY_MS = 10 * 60 * 1000; // after a failed refresh, try again this often
 
 function loadCache() {
   try {
@@ -53,13 +54,15 @@ async function refresh() {
 
 /** Returns { clientVersion, apiSalt, signPaths, encryptPaths, rsaPublicKeyPem, stale:boolean, source }. */
 async function getBundle({ force = false } = {}) {
-  if (mem && !force) return mem;
+  // A hosted server runs for weeks: the in-memory copy has to expire too, not only the file.
+  if (mem && !force && Date.now() - memAt < (mem.stale ? STALE_RETRY_MS : defaults.bundleCacheMs)) return mem;
   let rec = force ? null : loadCache();
   let source = 'cache';
   if (!rec) {
     try { rec = await refresh(); source = 'live'; }
     catch (e) {
-      console.error(`⚠ bundle refresh failed (${e.message}); using captured defaults`);
+      console.error(`⚠ bundle refresh failed (${e.message}); using ${mem ? 'the previous values' : 'captured defaults'}`);
+      if (mem) { mem = { ...mem, stale: true }; memAt = Date.now(); return mem; }
       rec = null;
     }
   }
@@ -78,6 +81,7 @@ async function getBundle({ force = false } = {}) {
     source: rec ? source : 'defaults',
     fetched_at: rec?.fetched_at || null,
   };
+  memAt = Date.now();
   return mem;
 }
 

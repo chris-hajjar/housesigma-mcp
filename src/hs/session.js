@@ -152,16 +152,31 @@ async function getSession(opts = {}) {
   mem = toSession(fresh, chk, 'login'); save(mem); return mem;
 }
 
+const SECRET_MARGIN_MS = 5 * 60 * 1000, SECRET_RETRY_MS = 10 * 60 * 1000;
+let secretTriedAt = 0;
+const secretExpired = s => Number(s.secret?.expired_at) > 0 && s.secret.expired_at * 1000 - Date.now() < SECRET_MARGIN_MS;
+
+/** Get a new encryption secret for the current token. /refresh first; /check also returns the current one. */
+async function renewSecret(s) {
+  secretTriedAt = Date.now();
+  const env = await rawPost('/init/accesstoken/refresh', {}, { token: s.token, userId: s.userId });
+  const secret = (env.status && env.data?.secret) || (await check(s.token)).secret;
+  if (secret) { s.secret = secret; mem = s; save(s); }
+}
+
 /** Provider used by client.post(): current auth, secret refresh, invalidation. */
 const authProvider = {
   async get() {
     const s = mem || await getSession();
+    // The secret expires while a hosted server keeps running; renew it before it is used.
+    if (secretExpired(s) && Date.now() - secretTriedAt > SECRET_RETRY_MS) {
+      await renewSecret(s).catch(e => console.error(`⚠ secret renewal failed (${e.message})`));
+    }
     return { token: s.token, userId: s.userId, secret: s.secret, province: s.province };
   },
   async refreshSecret() {
     const s = mem || await getSession();
-    const env = await rawPost('/init/accesstoken/refresh', {}, { token: s.token, userId: s.userId });
-    if (env.status && env.data?.secret) { s.secret = env.data.secret; mem = s; save(s); }
+    await renewSecret(s);
     return this.get();
   },
   invalidate() { clear(); },

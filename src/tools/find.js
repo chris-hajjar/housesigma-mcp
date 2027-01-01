@@ -3,12 +3,14 @@
 const { z } = require('zod');
 const { paths, defaults } = require('../config');
 const { readJson, writeJson } = require('../store');
-const { withApi, normRow, maybeCsv, json, passesFilters } = require('./util');
+const { withApi, normRow, maybeCsv, json, passesFilters, fetchBasicMany } = require('./util');
+const { isOutage } = require('../hs/client');
 const pull = require('../pull');
 
 const MODES = { rent: [2], sale: [1], sold: [3], leased: [4], delisted: [5, 6] };
 const HOUSE_TYPES = { all: 'all', detached: 'D.', semi: 'S.', 'semi-detached': 'S.', townhouse: 'A.', 'freehold townhouse': 'A.', 'condo townhouse': 'T.', condo: 'C.', 'condo apt': 'C.', apartment: 'C.', link: 'L.', multiplex: 'M.', land: 'V.', 'vacant land': 'V.', other: 'O.' };
 const PROVINCE_NAMES = { ON: 'Ontario', BC: 'British Columbia', AB: 'Alberta' };
+const BASIC_MAX = 30;     // reduced mode costs one request per listing
 const PREVIEW_BATCH = 30; // /listing/preview/many returns at most 30
 
 async function filtersVocab(api) {
@@ -216,9 +218,16 @@ async function runSearch(api, p, province) {
   const vocab = await filtersVocab(api).catch(() => null);
   const body = buildBody(p, bounds, vocab);
   const limit = p.limit || 50;
+  let note;
   let rows = [], total = 0;
   for (let pg = p.page || 1, pages = 0; rows.length < limit && pages < 50; pg++, pages++) {
-    const d = await api.post('/search/mapsearchv3/list', { ...body, page: pg });
+    let d;
+    try { d = await api.post('/search/mapsearchv3/list', { ...body, page: pg }); }
+    catch (e) {
+      if (!isOutage(e) || rows.length) throw e;
+      ({ rows, total, note } = await basicSearch(api, p, body, limit));
+      break;
+    }
     const list = d.houseList || [];
     total = d.total ?? total;
     rows.push(...list.map(normRow).filter(r => !p.den || p.den === 'any' || passesFilters(r, { den: p.den })));
@@ -227,7 +236,20 @@ async function runSearch(api, p, province) {
   const seen = new Set();
   rows = rows.filter(r => !r.id || (!seen.has(r.id) && seen.add(r.id))).slice(0, limit);
   rows.sort(SORTS[p.sort || 'newest']);
-  return { rows, total, bounds, resolved, mode };
+  return { rows, total, bounds, resolved, mode, note };
+}
+
+/** search_listings while the paged list is down: ids from the map pins, then one basic lookup each. */
+async function basicSearch(api, p, body, limit) {
+  const d = await api.post('/search/mapsearchv3/listing', { ...body, zoom: 18 });
+  const pins = d.list || [];
+  const ids = Array.from(new Set([].concat(...pins.map(c => c.ids || []))));
+  const total = pins.reduce((a, c) => a + (c.count || 0), 0);
+  const start = ((p.page || 1) - 1) * 20;
+  const take = ids.slice(start, start + Math.min(limit, BASIC_MAX));
+  const found = await fetchBasicMany(api, take);
+  const rows = found.filter(r => !r.error && (r.hidden || passesFilters(r, p)));
+  return { rows, total, note: `HouseSigma's list endpoint is failing, so this is a reduced result: ${take.length} of ${total} matches checked, not in newest-first order, no descriptions. Narrow the search or use page for more.` };
 }
 
 /** Complete, stable result set for a box (pins + previews), filtered client-side. Used by whats_new. */
