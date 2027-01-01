@@ -5,7 +5,7 @@ const fs = require('fs'), os = require('os'), path = require('path'), crypto = r
 const test = require('node:test'), assert = require('node:assert');
 const PORT = 20000 + Math.floor(Math.random() * 20000), BASE = `http://localhost:${PORT}`, CB = 'https://claude.ai/api/mcp/auth_callback';
 const DIR = process.env.HS_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hsh-'));
-Object.assign(process.env, { PORT: String(PORT), PUBLIC_URL: BASE, HS_ALLOWED_ACCOUNTS: 'ann@x.ca,bob@x.ca', MCP_BEARER: 'static-token', MCP_BEARER_ACCOUNT: 'bob@x.ca' });
+Object.assign(process.env, { PORT: String(PORT), PUBLIC_URL: BASE, HS_ALLOWED_ACCOUNTS: 'ann@x.ca,bob@x.ca', MCP_BEARER: 'static-token', MCP_BEARER_ACCOUNT: 'bob@x.ca', SESSION_KEY: 'test-session-key-'.repeat(3) });
 // Left over from the single-account version: Ann's session and a tracked search.
 fs.writeFileSync(path.join(DIR, 'session.json'), JSON.stringify({ token: 'old-session', userId: 1, user: { email: 'ann@x.ca' } }));
 const sha = x => crypto.createHash('sha256').update(x).digest('hex');
@@ -86,14 +86,20 @@ test('wrong password and uninvited accounts are refused', async () => {
   const eve = await signIn('eve@x.ca', 'pw-eve');
   assert.equal(eve.r.status, 400); assert.match(await eve.r.text(), /invited accounts/);
 });
-test('the bookmark route connects an account without a password', async () => {
-  const f = await begin();
-  const g = await fetch(`${BASE}/hs/connect?p=${f.id}`, { redirect: 'manual' });
-  const cookie = g.headers.get('set-cookie').split(';')[0];
-  const send = (token, c) => fetch(`${BASE}/hs/receive`, { method: 'POST', headers: { 'content-type': 'application/json', ...(c ? { cookie: c } : {}) }, body: JSON.stringify({ token }) });
-  assert.equal((await send('browser-token-bob')).status, 403);
-  const j = await (await send('browser-token-bob', cookie)).json();
-  assert.ok((await redeem(f, j.redirect)).access_token);
+test('sessions are sealed on disk, and an unapproved return address is refused', async () => {
+  // Every stored session is ciphertext — no readable HouseSigma token sits on the volume.
+  const files = fs.readdirSync(path.join(DIR, 'users'), { recursive: true }).filter(f => String(f).endsWith('session.json'));
+  assert.ok(files.length);
+  for (const f of files) {
+    const raw = fs.readFileSync(path.join(DIR, 'users', f), 'utf8');
+    assert.match(raw, /^v1\./); assert.doesNotMatch(raw, /old-session|browser-token|pw-/);
+  }
+  // A client that tries to hand the code back to a site we don't allow is blocked at sign-in.
+  const evil = 'https://evil.example/cb';
+  const c = await (await fetch(`${BASE}/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'x', redirect_uris: [evil], token_endpoint_auth_method: 'none' }) })).json();
+  const q = new URLSearchParams({ client_id: c.client_id, redirect_uri: evil, response_type: 'code', state: 's', code_challenge: crypto.createHash('sha256').update('v').digest('base64url'), code_challenge_method: 'S256' });
+  const body = await (await fetch(`${BASE}/authorize?${q}`, { redirect: 'manual' })).text();
+  assert.match(body, /isn.t allowed|Can.t connect/);
 });
 test('the fixed token acts as its account only', async () => {
   assert.match(JSON.stringify(await tool('static-token', 'my_saved', { kind: 'notes' })), /note of bob/);

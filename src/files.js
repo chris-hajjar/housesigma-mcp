@@ -6,12 +6,16 @@ const fs = require('fs');
 const path = require('path');
 const { paths, userDir } = require('./config');
 const { uid } = require('./context');
+const vault = require('./vault');
 
 const LINK_MS = 24 * 3600e3, KEEP_MS = 7 * 24 * 3600e3;
 const KEY_FILE = path.join(paths.data, 'files.key');
 let base = null;
 let key = null;
+// Hosted, the link-signing key is derived from the vault master, so there is no key file on the volume.
+// Locally, fall back to a random key file as before.
 const sign = s => {
+  if (vault.isOn()) return crypto.createHmac('sha256', vault.mac('file-links', 'v1')).update(s).digest('base64url');
   if (!key) { try { key = fs.readFileSync(KEY_FILE); } catch { key = crypto.randomBytes(32); fs.writeFileSync(KEY_FILE, key, { mode: 0o600 }); } }
   return crypto.createHmac('sha256', key).update(s).digest('base64url');
 };

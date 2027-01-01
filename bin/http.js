@@ -17,11 +17,12 @@ const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/ser
 const { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } = require('@modelcontextprotocol/sdk/server/auth/router.js');
 const { requireBearerAuth } = require('@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js');
 const { buildServer } = require('../src/server');
+const { initVault } = require('../src/vault');
+const { migrateAtRest } = require('../src/store');
 const { createAuth } = require('../src/auth');
 const { withUser } = require('../src/context');
 const { mountFiles } = require('../src/files');
 const { getBundle } = require('../src/hs/bundle');
-const { mountRemoteLogin } = require('../src/hs/remote_login');
 
 const PORT = Number(process.env.PORT || 8787);
 const BEARER = process.env.MCP_BEARER || undefined;
@@ -30,15 +31,23 @@ const PUBLIC_URL = (process.env.PUBLIC_URL
 
 const baseUrl = new URL(PUBLIC_URL);
 const mcpUrl = new URL('/mcp', baseUrl);
-const { provider, loginHandler, finishWithToken, isPending } = createAuth({
+initVault(); // seal data at rest with SESSION_KEY before anything touches the volume
+const { provider, loginHandler } = createAuth({
   allowed: process.env.HS_ALLOWED_ACCOUNTS, bearer: BEARER, bearerAccount: process.env.MCP_BEARER_ACCOUNT,
 });
+migrateAtRest(); // retire any plaintext left from before encryption was on
 
 const app = express();
 app.set('trust proxy', 1); // Railway / any single reverse proxy: real client IP for rate limits
 app.disable('x-powered-by');
-app.use((_req, res, next) => { // sign-in pages must not be framed or leak their address
-  res.set({ 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
+app.use((_req, res, next) => { // sign-in pages must not be framed, cached, or leak their address
+  res.set({
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  });
   next();
 });
 
@@ -48,9 +57,6 @@ app.get('/health', (_req, res) => res.json({ ok: true }));
 // /authorize (shows the HouseSigma sign-in page), /token, /register, /revoke.
 app.use(mcpAuthRouter({ provider, issuerUrl: baseUrl, resourceServerUrl: mcpUrl, resourceName: 'HouseSigma MCP' }));
 app.post('/login', express.urlencoded({ extended: false, limit: '4kb' }), loginHandler);
-
-// For Google accounts without a password (see src/hs/remote_login.js).
-mountRemoteLogin(app, { publicUrl: PUBLIC_URL, isPending, finishWithToken });
 
 mountFiles(app, PUBLIC_URL); // CSV downloads
 

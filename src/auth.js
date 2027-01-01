@@ -24,12 +24,29 @@ const { readJson, writeJson } = require('./store');
 const { InvalidTokenError, InvalidGrantError } = require('@modelcontextprotocol/sdk/server/auth/errors.js');
 
 const STATE_FILE = path.join(paths.data, 'oauth.json');
-const ACCESS_TTL_S = 24 * 60 * 60;          // 1 day; clients refresh silently
-const REFRESH_TTL_S = 90 * 24 * 60 * 60;    // 90 days of not using it before you have to sign in again
+const ACCESS_TTL_S = 60 * 60;               // 1 hour; clients refresh silently
+const REFRESH_TTL_S = 30 * 24 * 60 * 60;    // 30 days of not using it before you have to sign in again
 const CODE_TTL_MS = 5 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
-const FAIL_LIMIT = 8;                       // wrong passwords per IP per window
+const FAIL_LIMIT = 8;                       // wrong passwords per IP (or per login) per window
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
+
+// Where a client may be sent back after sign-in. This stops a stranger from pointing the connect flow at a
+// site they control to capture a code. Add hosts with HS_REDIRECT_HOSTS (comma-separated).
+const REDIRECT_HOSTS = ['claude.ai', 'claude.com', 'anthropic.com', 'chatgpt.com', 'openai.com', 'cursor.com', 'vscode.dev', 'localhost', '127.0.0.1',
+  ...String(process.env.HS_REDIRECT_HOSTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)];
+const REDIRECT_SCHEMES = ['cursor:', 'vscode:', 'vscode-insiders:', 'http:', 'https:'];
+function allowedRedirect(uri) {
+  let u; try { u = new URL(uri); } catch { return false; }
+  if (!REDIRECT_SCHEMES.includes(u.protocol)) return false;
+  if (['cursor:', 'vscode:', 'vscode-insiders:'].includes(u.protocol)) return true; // desktop app handback
+  if (u.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(u.hostname)) return false; // https only off-box
+  const h = u.hostname.toLowerCase();
+  return REDIRECT_HOSTS.some(d => h === d || h.endsWith('.' + d));
+}
+
+// Our own address, to reject cross-site form posts to /login.
+const SELF_ORIGIN = String(process.env.PUBLIC_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '')).replace(/\/+$/, '');
 
 const rand = (n = 32) => crypto.randomBytes(n).toString('base64url');
 const hash = s => crypto.createHash('sha256').update(s).digest('hex');
@@ -92,6 +109,9 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
 
     // Show the sign-in page. The OAuth details stay server-side under a one-time id, so the form can't be tampered with.
     async authorize(client, params, res) {
+      if (!allowedRedirect(params.redirectUri)) {
+        return res.status(400).type('html').send(page('Can’t connect', '<p class="err">This app’s return address isn’t allowed, so sign-in is blocked. If this is your own client, add its host with HS_REDIRECT_HOSTS.</p>'));
+      }
       const id = rand(16);
       pending.set(id, { clientId: client.client_id, params, exp: Date.now() + PENDING_TTL_MS });
       res.status(200).type('html').send(loginPage({ id, client: who(client, params) }));
@@ -124,10 +144,13 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
         const email = (bearerAccount || ownerEmail || '').toLowerCase();
         const id = Object.keys(state.users).find(u => state.users[u].email === email);
         if (!hasSession(id)) throw new InvalidTokenError('The MCP_BEARER account has not connected yet');
+        if (!mayConnect(state.users[id]?.email)) throw new InvalidTokenError('The MCP_BEARER account is no longer allowed to connect.');
         return { token, clientId: 'static-bearer', scopes: [], expiresAt: now() + 3600, extra: { uid: id } };
       }
       const r = state.access[hash(token)];
       if (!r || r.expiresAt < now() || !hasSession(r.uid)) throw new InvalidTokenError('Invalid or expired access token');
+      // Re-check the allowlist on every request, so removing someone cuts off their live tokens at once.
+      if (!mayConnect(state.users[r.uid]?.email)) throw new InvalidTokenError('This account is no longer allowed to connect.');
       return { token, clientId: r.clientId, scopes: r.scopes || [], expiresAt: r.expiresAt, resource: r.resource ? new URL(r.resource) : undefined, extra: { uid: r.uid } };
     },
 
@@ -168,6 +191,11 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
   // POST /login — the sign-in form submits here.
   async function loginHandler(req, res) {
     res.setHeader('Cache-Control', 'no-store');
+    // A cross-site page must not be able to post this form on someone's behalf.
+    const origin = req.headers.origin;
+    if (SELF_ORIGIN && origin && origin !== SELF_ORIGIN) {
+      return res.status(403).type('html').send(loginPage({ error: 'This sign-in came from the wrong place. Start again from your app.' }));
+    }
     const ip = req.ip || 'unknown';
     const f = fails.get(ip);
     if (f && f.n >= FAIL_LIMIT && f.until > Date.now()) {
@@ -177,16 +205,24 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
     if (!p) return res.status(400).type('html').send(loginPage({ error: 'This sign-in expired. Go back to your app and connect again.' }));
     const client = who(state.clients[p.clientId] || {}, p.params);
     const login = String(req.body?.login || '').trim(), pass = String(req.body?.password || '');
+    const lkey = 'l:' + login.toLowerCase();
+    const lf = login && fails.get(lkey);
+    if (lf && lf.n >= FAIL_LIMIT && lf.until > Date.now()) {
+      return res.status(429).type('html').send(loginPage({ id, client, login, error: 'Too many wrong attempts for this account. Try again in 15 minutes.' }));
+    }
     try {
       if (!login || !pass) throw new Error('Enter your HouseSigma email and password.');
       const { token, chk } = await passwordSignIn({ login, pass });
       const to = finish(id, { token, chk, source: 'password' });
-      fails.delete(ip);
+      fails.delete(ip); fails.delete(lkey);
       res.redirect(302, to);
     } catch (e) {
       if (e.rejected) {
-        const c = f && f.until > Date.now() ? f : { n: 0, until: Date.now() + FAIL_WINDOW_MS };
-        c.n += 1; fails.set(ip, c);
+        for (const k of [ip, lkey]) {
+          const prev = fails.get(k);
+          const c = prev && prev.until > Date.now() ? prev : { n: 0, until: Date.now() + FAIL_WINDOW_MS };
+          c.n += 1; fails.set(k, c);
+        }
       }
       res.status(e.rejected ? 401 : 400).type('html').send(loginPage({ id, client, login, error: e.message }));
     }
@@ -221,9 +257,8 @@ ${id ? `<form method="post" action="/login">
 <label>HouseSigma password<input type="password" name="password" autocomplete="current-password" required></label>
 <button class="btn" type="submit">Sign in</button>
 </form>
-<p class="note">This is an independent tool, not made by HouseSigma. Your password is sent to HouseSigma to sign you in, and is not saved here.</p>
-<details><summary>I sign in with Google</summary>
-<p>Set a password with "Forgot password" on HouseSigma, then use it here with the same email. Or <a href="/hs/connect?p=${encodeURIComponent(id)}">connect from your browser</a> without one.</p></details>` : ''}`);
+<p class="note">Independent tool, not made by HouseSigma. Your password is passed to HouseSigma to sign you in and is never stored here.</p>
+<p class="note">Sign in to HouseSigma with Google? Set a HouseSigma password first (Forgot password), then use it here with the same email.</p>` : ''}`);
 }
 
 module.exports = { createAuth };

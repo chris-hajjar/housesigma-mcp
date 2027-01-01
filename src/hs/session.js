@@ -15,6 +15,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { paths, defaults } = require('../config');
 const { rawPost } = require('./client');
+const { readJson, writeJson } = require('../store');
 
 const { uid, perUser } = require('../context');
 const cur = perUser(() => ({ mem: null, triedAt: 0 })); // mem: { token, userId, user, secret, province, saved_at, source, ua }
@@ -25,13 +26,19 @@ function setUserAgent(ua) { capturedUa = ua; defaults.userAgent = ua; }
 if (process.env.HS_USER_AGENT) setUserAgent(process.env.HS_USER_AGENT);
 
 function load() {
-  try { return JSON.parse(fs.readFileSync(paths.session, 'utf8')); } catch { return null; }
+  return readJson(paths.session, null); // sealed at rest when hosted; store.js handles it
 }
 function save(s) {
-  fs.writeFileSync(paths.session, JSON.stringify(s, null, 2), { mode: 0o600 });
+  writeJson(paths.session, s);
 }
 function clear() {
+  const s = cur().mem;
   cur().mem = null;
+  // If we created this session from a password, tell HouseSigma to drop it too, so signing out here really
+  // ends it. Best-effort: never block or throw on the way out.
+  if (s?.source === 'password' && s.token) {
+    rawPost('/auth/user/signout', {}, { token: s.token, userId: s.userId, ua: s.ua }).catch(() => {});
+  }
   try { fs.unlinkSync(paths.session); } catch { /* gone */ }
 }
 
@@ -59,7 +66,8 @@ function toSession(token, chk, source, ua) {
   return {
     token,
     userId: chk.user?.user_id || chk.user?.id || null,
-    user: chk.user ? { name: chk.user.name || chk.user.nickname || null, email: chk.user.email || null, phone: chk.user.phone || null, province: chk.user.province || null, lang: chk.user.lang || null } : null,
+    // Keep only what the tools show (name, email). Phone is never stored.
+    user: chk.user ? { name: chk.user.name || chk.user.nickname || null, email: chk.user.email || null, phone: null, province: chk.user.province || null, lang: chk.user.lang || null } : null,
     secret: chk.secret,
     province: chk.province || chk.user?.province || defaults.province,
     vow_agent: chk.vow_agent || null,
