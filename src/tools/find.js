@@ -298,7 +298,7 @@ async function search(api, p, province, fresh) {
       }
     }
     const first = await api.post('/search/mapsearchv3/list', { ...body, page });
-    const total = first.total ?? 0;
+    const total = Math.max(first.total ?? 0, pins.count);
     const more = Math.min(50, Math.ceil(Math.min(limit, total) / 20)) - 1;
     const rest = await Promise.all(Array.from({ length: Math.max(0, more) }, (_, i) => api.post('/search/mapsearchv3/list', { ...body, page: page + 1 + i })));
     const rows = fits([first, ...rest].flatMap(d => (d.houseList || []).map(normRow))).sort(SORTS[sort]);
@@ -433,7 +433,7 @@ function register(server, province) {
     }
     const [r, tags] = await Promise.all([runSearch(api, p, province), p.tags?.length && p.mode !== 'precon' ? tagListings(api, p, province, p.tags) : null]);
     if (tags) r.rows = r.rows.map(x => ({ ...x, tags: tags[x.id] || [] }));
-    const out = { mode: r.mode, area: describeArea(r, p), matches: r.total >= pull.CAP ? `${r.total}+ (HouseSigma shows at most 4,000 per box; use all:true for everything)` : r.total, showing: r.rows.length, listings: r.rows, note: [r.note, hiddenNote(r.rows)].filter(Boolean).join(' ') || undefined };
+    const out = { mode: r.mode, area: describeArea(r, p), matches: r.total, showing: r.rows.length, listings: r.rows, note: [r.note, hiddenNote(r.rows)].filter(Boolean).join(' ') || undefined };
     return maybeCsv(out, r.rows, p, 'search_listings', p.where || (p.polygon_id ? `polygon-${p.polygon_id}` : 'bounds'));
   }));
 
