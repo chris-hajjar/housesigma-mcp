@@ -45,11 +45,24 @@ function checkGuard() {
   saveGuard();
 }
 
-const pace = perUser(() => ({ queue: [], active: 0, tokens: defaults.burst, at: Date.now(), timer: null, renewing: null, renewedAt: 0 }));
+// HouseSigma answers full listing details once a second per login and makes the rest wait. They get a lane of
+// their own, one at a time, so a batch of them never holds up searches.
+const SLOW = ['/listing/info/detail_v2'];
+const pace = perUser(() => ({ queue: [], slow: [], slowBusy: false, active: 0, tokens: defaults.burst, at: Date.now(), timer: null, renewing: null, renewedAt: 0 }));
 /** Run fn when this account has room: at most `parallel` at once, `burst` in a row, then one per spacingMs. */
-function schedule(fn) {
+function schedule(fn, path) {
   const q = pace();
+  if (SLOW.includes(path)) return new Promise((resolve, reject) => { q.slow.push({ fn, resolve, reject }); pumpSlow(q); });
   return new Promise((resolve, reject) => { q.queue.push({ fn, resolve, reject }); pump(q); });
+}
+async function pumpSlow(q) {
+  if (q.slowBusy) return;
+  q.slowBusy = true;
+  while (q.slow.length) {
+    const { fn, resolve, reject } = q.slow.shift();
+    try { checkGuard(); resolve(await fn()); } catch (e) { reject(e); }
+  }
+  q.slowBusy = false;
 }
 function pump(q) {
   while (q.queue.length && q.active < defaults.parallel) {
@@ -170,7 +183,7 @@ function post(path, body, authProvider, { retry = true } = {}) {
       throw new HsError(`${env.error?.message || 'request failed'} (code ${env.error?.code ?? '?'}, ${path})`, { code: env.error?.code, path, data: env.data });
     }
     return env.data;
-  });
+  }, path);
 }
 
 // Answers kept in memory per account. The same question asked twice at once is sent once.
