@@ -1,18 +1,25 @@
-// auth.js — single-user OAuth for the remote (HTTP) server, so claude.ai and Claude Desktop can add it like a
-// normal connector: paste the URL, click Connect, type your password once.
+// auth.js — OAuth for the hosted server: paste the URL in any MCP client, click Connect, sign in with your
+// HouseSigma account. Every token belongs to one HouseSigma account, and each account only ever sees its own data.
 //
-// The MCP SDK does the OAuth plumbing (discovery metadata, client registration, PKCE, token endpoint).
-// This file is the small part the SDK leaves to us: a password page, and somewhere to keep clients and tokens.
+// The MCP SDK does the OAuth plumbing (discovery, client registration, PKCE, token endpoint). HouseSigma has no
+// OAuth of its own, so our sign-in page passes the email and password to HouseSigma once and keeps only the session
+// token that comes back. Passwords are never stored or logged.
 //
-//   MCP_PASSWORD  required. The one password the sign-in page accepts.
-//   MCP_BEARER    optional. A fixed token for headless clients (OpenClaw, scripts): Authorization: Bearer <it>.
+//   HS_ALLOWED_ACCOUNTS  who may connect: "*" for any HouseSigma account, or emails separated by commas.
+//                        Unset: only the account this server was already signed in to.
+//   MCP_BEARER           optional fixed token for headless clients, acting as MCP_BEARER_ACCOUNT (an email that has
+//                        connected once; default: the account this server was already signed in to).
 //
-// State lives in data/oauth.json (clients + SHA-256 hashes of tokens, never the tokens themselves), so a redeploy
-// with a persistent data/ volume keeps you connected. Codes and pending sign-ins are memory-only (minutes).
+// State lives in data/oauth.json (clients, account emails, SHA-256 hashes of tokens). Codes and pending sign-ins
+// are memory-only. If an account's HouseSigma session ends, its tokens stop working and the client asks to reconnect.
 'use strict';
 const crypto = require('crypto');
 const path = require('path');
-const { paths } = require('./config');
+const fs = require('fs');
+const { paths, userDir, ensureDirs } = require('./config');
+const { withUser } = require('./context');
+const { passwordSignIn, checkBound, adopt, accountId } = require('./hs/session');
+const { page, esc } = require('./hs/remote_login');
 const { readJson, writeJson } = require('./store');
 const { InvalidTokenError, InvalidGrantError } = require('@modelcontextprotocol/sdk/server/auth/errors.js');
 
@@ -21,7 +28,7 @@ const ACCESS_TTL_S = 24 * 60 * 60;          // 1 day; clients refresh silently
 const REFRESH_TTL_S = 90 * 24 * 60 * 60;    // 90 days of not using it before you have to sign in again
 const CODE_TTL_MS = 5 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
-const FAIL_LIMIT = 5;                       // wrong passwords per IP per window
+const FAIL_LIMIT = 8;                       // wrong passwords per IP per window
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 
 const rand = (n = 32) => crypto.randomBytes(n).toString('base64url');
@@ -34,15 +41,15 @@ function sameSecret(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+function createAuth({ allowed = '', bearer, bearerAccount }) {
+  const owner = readJson(path.join(paths.data, 'session.json'), null); // from the single-account version
+  const ownerEmail = owner?.user?.email?.toLowerCase();
+  const list = allowed.toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
+  const mayConnect = email => list.includes('*') || (email && (list.includes(email) || (!list.length && email === ownerEmail)));
+  const hasSession = id => !!id && fs.existsSync(path.join(userDir(id), 'session.json'));
 
-function createAuth({ password, bearer }) {
-  if (!password) throw new Error('MCP_PASSWORD is required');
-
-  const state = readJson(STATE_FILE, { clients: {}, access: {}, refresh: {} });
-  for (const k of ['clients', 'access', 'refresh']) state[k] = state[k] || {};
+  const state = readJson(STATE_FILE, { clients: {}, access: {}, refresh: {}, users: {} });
+  for (const k of ['clients', 'access', 'refresh', 'users']) state[k] = state[k] || {};
   const save = () => {
     const t = now();
     for (const [h, r] of Object.entries(state.access)) if (r.expiresAt < t) delete state.access[h];
@@ -50,15 +57,29 @@ function createAuth({ password, bearer }) {
     writeJson(STATE_FILE, state);
   };
 
+  // Upgrade from the single-account version, once: its account becomes the first user, keeps its session and tracked
+  // searches, and the connections it already approved keep working.
+  const ownerId = owner?.token && accountId({ id: owner.userId });
+  if (ownerId && !state.users[ownerId]) {
+    ensureDirs(ownerId);
+    for (const f of ['session.json', 'searches.json', 'snapshots', 'pulls.json']) {
+      const from = path.join(paths.data, f);
+      if (fs.existsSync(from)) fs.cpSync(from, path.join(userDir(ownerId), f), { recursive: true });
+    }
+    for (const r of [...Object.values(state.access), ...Object.values(state.refresh)]) r.uid = r.uid || ownerId;
+    state.users[ownerId] = { email: ownerEmail || '' };
+    save();
+  }
+
   const codes = new Map();    // code -> { clientId, challenge, redirectUri, scopes, resource, exp }
   const pending = new Map();  // request id -> { clientId, params, exp }
   const fails = new Map();    // ip -> { n, until }
 
-  function issue(clientId, scopes, resource) {
+  function issue(uid, clientId, scopes, resource) {
     const access = rand(), refresh = rand();
     const t = now();
-    state.access[hash(access)] = { clientId, scopes, resource, expiresAt: t + ACCESS_TTL_S };
-    state.refresh[hash(refresh)] = { clientId, scopes, resource, expiresAt: t + REFRESH_TTL_S };
+    state.access[hash(access)] = { uid, clientId, scopes, resource, expiresAt: t + ACCESS_TTL_S };
+    state.refresh[hash(refresh)] = { uid, clientId, scopes, resource, expiresAt: t + REFRESH_TTL_S };
     save();
     return { access_token: access, token_type: 'bearer', expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: scopes.join(' ') };
   }
@@ -69,11 +90,11 @@ function createAuth({ password, bearer }) {
       registerClient: client => { state.clients[client.client_id] = client; save(); return client; },
     },
 
-    // Show the password page. The OAuth details stay server-side under a one-time id, so the form can't be tampered with.
+    // Show the sign-in page. The OAuth details stay server-side under a one-time id, so the form can't be tampered with.
     async authorize(client, params, res) {
       const id = rand(16);
       pending.set(id, { clientId: client.client_id, params, exp: Date.now() + PENDING_TTL_MS });
-      res.status(200).type('html').send(loginPage({ id, clientName: client.client_name }));
+      res.status(200).type('html').send(loginPage({ id, client: who(client, params) }));
     },
 
     async challengeForAuthorizationCode(client, code) {
@@ -87,24 +108,27 @@ function createAuth({ password, bearer }) {
       codes.delete(code); // single use
       if (!c || c.clientId !== client.client_id || c.exp < Date.now()) throw new InvalidGrantError('Invalid or expired authorization code');
       if (redirectUri && redirectUri !== c.redirectUri) throw new InvalidGrantError('redirect_uri mismatch');
-      return issue(client.client_id, c.scopes, c.resource);
+      return issue(c.uid, client.client_id, c.scopes, c.resource);
     },
 
     async exchangeRefreshToken(client, refreshToken) {
       const h = hash(refreshToken);
       const r = state.refresh[h];
-      if (!r || r.clientId !== client.client_id || r.expiresAt < now()) throw new InvalidGrantError('Invalid or expired refresh token');
+      if (!r || r.clientId !== client.client_id || r.expiresAt < now() || !hasSession(r.uid)) throw new InvalidGrantError('Invalid or expired refresh token');
       delete state.refresh[h]; // rotate
-      return issue(client.client_id, r.scopes, r.resource);
+      return issue(r.uid, client.client_id, r.scopes, r.resource);
     },
 
     async verifyAccessToken(token) {
       if (bearer && sameSecret(token, bearer)) {
-        return { token, clientId: 'static-bearer', scopes: [], expiresAt: now() + 3600 };
+        const email = (bearerAccount || ownerEmail || '').toLowerCase();
+        const id = Object.keys(state.users).find(u => state.users[u].email === email);
+        if (!hasSession(id)) throw new InvalidTokenError('The MCP_BEARER account has not connected yet');
+        return { token, clientId: 'static-bearer', scopes: [], expiresAt: now() + 3600, extra: { uid: id } };
       }
       const r = state.access[hash(token)];
-      if (!r || r.expiresAt < now()) throw new InvalidTokenError('Invalid or expired access token');
-      return { token, clientId: r.clientId, scopes: r.scopes || [], expiresAt: r.expiresAt, resource: r.resource ? new URL(r.resource) : undefined };
+      if (!r || r.expiresAt < now() || !hasSession(r.uid)) throw new InvalidTokenError('Invalid or expired access token');
+      return { token, clientId: r.clientId, scopes: r.scopes || [], expiresAt: r.expiresAt, resource: r.resource ? new URL(r.resource) : undefined, extra: { uid: r.uid } };
     },
 
     async revokeToken(client, { token }) {
@@ -115,40 +139,65 @@ function createAuth({ password, bearer }) {
     },
   };
 
-  // POST /login — the password form submits here.
-  function loginHandler(req, res) {
-    res.setHeader('Cache-Control', 'no-store');
-    const ip = req.ip || 'unknown';
-    const f = fails.get(ip);
-    if (f && f.n >= FAIL_LIMIT && f.until > Date.now()) {
-      return res.status(429).type('html').send(loginPage({ id: req.body?.id || '', error: 'Too many wrong attempts. Try again in 15 minutes.', locked: true }));
-    }
+  const livePending = id => { const p = pending.get(id); return p && p.exp > Date.now() ? p : null; };
+  const who = (client, params) => ({ name: client.client_name, host: new URL(params.redirectUri).host });
 
-    const id = String(req.body?.id || '');
-    const p = pending.get(id);
-    if (!p || p.exp < Date.now()) {
-      pending.delete(id);
-      return res.status(400).type('html').send(loginPage({ id: '', error: 'This sign-in link expired. Go back and click Connect again.', locked: true }));
-    }
-
-    if (!sameSecret(req.body?.password || '', password)) {
-      const cur = f && f.until > Date.now() ? f : { n: 0, until: Date.now() + FAIL_WINDOW_MS };
-      cur.n += 1;
-      fails.set(ip, cur);
-      return res.status(401).type('html').send(loginPage({ id, error: 'Wrong password.' }));
-    }
-
-    fails.delete(ip);
+  /** HouseSigma said yes: set up the account's folder, and return where to send the browser (with the code). */
+  function finish(id, { token, chk, ua, source }) {
+    const p = livePending(id);
+    if (!p) throw new Error('This sign-in expired. Go back to your app and connect again.');
+    const uid = accountId(chk.user);
+    if (!uid) throw new Error('HouseSigma did not say which account this is. Try again.');
+    const email = String(chk.user.email || '').toLowerCase();
+    if (!mayConnect(email)) throw new Error('This server is limited to invited accounts, and yours is not on the list.');
+    ensureDirs(uid);
+    withUser(uid, () => adopt(token, chk, source, ua));
+    state.users[uid] = { email }; save();
     pending.delete(id);
     const code = rand();
     codes.set(code, {
-      clientId: p.clientId, challenge: p.params.codeChallenge, redirectUri: p.params.redirectUri,
+      uid, clientId: p.clientId, challenge: p.params.codeChallenge, redirectUri: p.params.redirectUri,
       scopes: p.params.scopes || [], resource: p.params.resource?.href, exp: Date.now() + CODE_TTL_MS,
     });
     const target = new URL(p.params.redirectUri);
     target.searchParams.set('code', code);
     if (p.params.state !== undefined) target.searchParams.set('state', p.params.state);
-    res.redirect(302, target.href);
+    return target.href;
+  }
+
+  // POST /login — the sign-in form submits here.
+  async function loginHandler(req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = req.ip || 'unknown';
+    const f = fails.get(ip);
+    if (f && f.n >= FAIL_LIMIT && f.until > Date.now()) {
+      return res.status(429).type('html').send(loginPage({ error: 'Too many wrong attempts. Try again in 15 minutes.' }));
+    }
+    const id = String(req.body?.id || ''), p = livePending(id);
+    if (!p) return res.status(400).type('html').send(loginPage({ error: 'This sign-in expired. Go back to your app and connect again.' }));
+    const client = who(state.clients[p.clientId] || {}, p.params);
+    const login = String(req.body?.login || '').trim(), pass = String(req.body?.password || '');
+    try {
+      if (!login || !pass) throw new Error('Enter your HouseSigma email and password.');
+      const { token, chk } = await passwordSignIn({ login, pass });
+      const to = finish(id, { token, chk, source: 'password' });
+      fails.delete(ip);
+      res.redirect(302, to);
+    } catch (e) {
+      if (e.rejected) {
+        const c = f && f.until > Date.now() ? f : { n: 0, until: Date.now() + FAIL_WINDOW_MS };
+        c.n += 1; fails.set(ip, c);
+      }
+      res.status(e.rejected ? 401 : 400).type('html').send(loginPage({ id, client, login, error: e.message }));
+    }
+  }
+
+  /** The bookmark route (Google accounts): a token from the person's own browser. */
+  async function finishWithToken(id, token, ua) {
+    if (!livePending(id)) throw new Error('This sign-in expired. Go back to your app and connect again.');
+    const chk = await checkBound(token, { tries: 3, ua });
+    if (!chk?.valid || !chk.bound) throw new Error('anonymous session');
+    return finish(id, { token, chk, ua, source: 'browser' });
   }
 
   // Housekeeping for the in-memory maps.
@@ -159,31 +208,22 @@ function createAuth({ password, bearer }) {
     for (const [k, v] of fails) if (v.until < t) fails.delete(k);
   }, 60 * 1000).unref();
 
-  return { provider, loginHandler };
+  return { provider, loginHandler, finishWithToken, isPending: id => !!livePending(id) };
 }
 
-function loginPage({ id, clientName, error, locked }) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HouseSigma MCP · Sign in</title>
-<style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#111827;--mute:#6b7280;--line:#e5e7eb;--accent:#1d4ed8;--err:#b91c1c}
-@media (prefers-color-scheme:dark){:root{--bg:#0b0f17;--card:#121826;--fg:#e5e7eb;--mute:#9ca3af;--line:#1f2937;--accent:#3b82f6;--err:#f87171}}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;padding:16px}
-.card{width:100%;max-width:360px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}
-h1{font-size:20px;margin:0 0 4px}p{margin:0 0 20px;color:var(--mute);font-size:14px}
-input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:transparent;color:var(--fg);font-size:16px}
-button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:9px;background:var(--accent);color:#fff;font-size:16px;font-weight:600;cursor:pointer}
-.err{color:var(--err);font-size:14px;margin:0 0 12px}
-</style></head><body><main class="card">
-<h1>HouseSigma MCP</h1>
-<p>${clientName ? `${esc(clientName)} wants to connect.` : 'Sign in to connect.'}</p>
-${error ? `<div class="err">${esc(error)}</div>` : ''}
-${locked ? '' : `<form method="post" action="/login">
+function loginPage({ id, client, login = '', error }) {
+  return page('Sign in with your HouseSigma account', `
+<p>${client ? `<b>${esc(client.name || 'An app')}</b> (${esc(client.host)}) wants to use HouseSigma as you.` : ''}</p>
+${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
+${id ? `<form method="post" action="/login">
 <input type="hidden" name="id" value="${esc(id)}">
-<input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
-<button type="submit">Connect</button>
-</form>`}
-</main></body></html>`;
+<label>Email or phone<input name="login" value="${esc(login)}" autocomplete="username" required></label>
+<label>HouseSigma password<input type="password" name="password" autocomplete="current-password" required></label>
+<button class="btn" type="submit">Sign in</button>
+</form>
+<p class="note">This is an independent tool, not made by HouseSigma. Your password is sent to HouseSigma to sign you in, and is not saved here.</p>
+<details><summary>I sign in with Google</summary>
+<p>Set a password with "Forgot password" on HouseSigma, then use it here with the same email. Or <a href="/hs/connect?p=${encodeURIComponent(id)}">connect from your browser</a> without one.</p></details>` : ''}`);
 }
 
 module.exports = { createAuth };

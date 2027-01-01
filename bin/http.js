@@ -3,10 +3,10 @@
 //
 //   PORT            default 8787 (Railway sets this)
 //   PUBLIC_URL      https://your-host (no trailing slash). On Railway, RAILWAY_PUBLIC_DOMAIN is used if unset.
-//   MCP_PASSWORD    required. The password for the sign-in page claude.ai / Claude Desktop shows on Connect.
+//   HS_ALLOWED_ACCOUNTS  who may connect: "*" (any HouseSigma account) or emails, comma-separated. See src/auth.js.
 //   MCP_BEARER      optional. Fixed token for headless clients: Authorization: Bearer <MCP_BEARER>
+//   MCP_BEARER_ACCOUNT   the HouseSigma email that token acts as.
 //   HS_DATA_DIR     where data/ lives. Point it at a persistent volume (e.g. /data).
-//   HS_ACCESS_TOKEN optional. Your HouseSigma token; or call the login tool with access_token once.
 //
 // claude.ai / Claude Desktop: add a custom connector with URL  <PUBLIC_URL>/mcp  and click Connect.
 // Claude Code:  claude mcp add --transport http housesigma <PUBLIC_URL>/mcp   (OAuth), or add
@@ -18,34 +18,41 @@ const { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } = require('@modelc
 const { requireBearerAuth } = require('@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js');
 const { buildServer } = require('../src/server');
 const { createAuth } = require('../src/auth');
+const { withUser } = require('../src/context');
+const { mountFiles } = require('../src/files');
+const { getBundle } = require('../src/hs/bundle');
 const { mountRemoteLogin } = require('../src/hs/remote_login');
 
 const PORT = Number(process.env.PORT || 8787);
-const PASSWORD = process.env.MCP_PASSWORD;
 const BEARER = process.env.MCP_BEARER || undefined;
 const PUBLIC_URL = (process.env.PUBLIC_URL
   || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : `http://localhost:${PORT}`)).replace(/\/+$/, '');
 
-if (!PASSWORD) { console.error('MCP_PASSWORD is required for the HTTP transport.'); process.exit(1); }
-if (PASSWORD.length < 12) console.error('⚠ MCP_PASSWORD is short. Use a long random one: this URL is public.');
-
 const baseUrl = new URL(PUBLIC_URL);
 const mcpUrl = new URL('/mcp', baseUrl);
-const { provider, loginHandler } = createAuth({ password: PASSWORD, bearer: BEARER });
+const { provider, loginHandler, finishWithToken, isPending } = createAuth({
+  allowed: process.env.HS_ALLOWED_ACCOUNTS, bearer: BEARER, bearerAccount: process.env.MCP_BEARER_ACCOUNT,
+});
 
 const app = express();
 app.set('trust proxy', 1); // Railway / any single reverse proxy: real client IP for rate limits
 app.disable('x-powered-by');
+app.use((_req, res, next) => { // sign-in pages must not be framed or leak their address
+  res.set({ 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
+  next();
+});
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
 // OAuth: /.well-known/oauth-authorization-server, /.well-known/oauth-protected-resource/mcp,
-// /authorize (shows the password page), /token, /register, /revoke.
+// /authorize (shows the HouseSigma sign-in page), /token, /register, /revoke.
 app.use(mcpAuthRouter({ provider, issuerUrl: baseUrl, resourceServerUrl: mcpUrl, resourceName: 'HouseSigma MCP' }));
 app.post('/login', express.urlencoded({ extended: false, limit: '4kb' }), loginHandler);
 
-// HouseSigma sign-in from any browser: the login tool hands out /hs/connect links (see src/hs/remote_login.js).
-mountRemoteLogin(app, { publicUrl: PUBLIC_URL });
+// For Google accounts without a password (see src/hs/remote_login.js).
+mountRemoteLogin(app, { publicUrl: PUBLIC_URL, isPending, finishWithToken });
+
+mountFiles(app, PUBLIC_URL); // CSV downloads
 
 const auth = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl) });
 
@@ -54,12 +61,15 @@ app.all('/mcp', auth, express.json({ limit: '1mb' }), async (req, res) => {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const server = buildServer();
     res.on('close', () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+    await withUser(req.auth.extra.uid, async () => {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    });
   } catch (e) {
     console.error('request failed:', e);
     if (!res.headersSent) res.status(500).json({ error: e.message });
   }
 });
 
+getBundle().catch(() => {}); // ready before the first request
 app.listen(PORT, () => console.error(`housesigma-mcp listening on ${mcpUrl.href} (port ${PORT})${BEARER ? ' · static bearer enabled' : ''}`));

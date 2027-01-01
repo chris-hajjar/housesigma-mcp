@@ -1,25 +1,16 @@
-// remote_login.js — HouseSigma sign-in for the hosted server, from any browser (phone or desktop).
+// remote_login.js — the fallback for accounts without a password (Google sign-in) on the hosted server.
 //
-// A server can't open a Chrome window, and a page on our domain can never read what housesigma.com stores
-// (browsers wall sites off from each other). So the hand-off is:
-//   1. The login tool returns a one-time link: <PUBLIC_URL>/hs/connect?c=<code>  (valid 15 min).
-//   2. Opening it sets a short-lived cookie on our domain that authorizes ONE session hand-off.
-//   3. You sign in on housesigma.com as usual, then tap the "Send to MCP" bookmark (saved once).
-//      The bookmark runs on housesigma.com, reads your session token, and opens <PUBLIC_URL>/hs/receive#t=<token>.
-//      The token rides in the #fragment, so it never reaches server logs; the receive page posts it back
-//      same-origin with the cookie, the server validates it with HouseSigma and saves it to data/session.json.
-//
-// Only http.js mounts this. In stdio (local) mode the login tool keeps opening Chrome as before.
+// HouseSigma offers no "sign in with HouseSigma", and a page on our domain can't read what housesigma.com stores.
+// So: the connect page links to /hs/connect, which authorizes ONE hand-off for that pending connection (cookie);
+// the person signs in on housesigma.com and taps the "Send to MCP" bookmark, which opens /hs/receive#t=<token>.
+// The token stays in the #fragment (never in server logs); the page posts it back with the cookie, and the
+// pending connection is completed.
 'use strict';
 const crypto = require('crypto');
 const express = require('express');
-const { getSession } = require('./session');
 
-const LINK_TTL_MS = 15 * 60 * 1000;
+const LINK_TTL_MS = 10 * 60 * 1000;
 const COOKIE = 'hs_connect';
-
-let linkMaker = null;            // set when mounted; the login tool checks for it
-const makeLink = () => (linkMaker ? linkMaker() : null);
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -38,41 +29,28 @@ function bookmarkletFor(publicUrl) {
 }
 
 /** Mount /hs/connect and /hs/receive on an express app. */
-function mountRemoteLogin(app, { publicUrl }) {
+function mountRemoteLogin(app, { publicUrl, isPending, finishWithToken }) {
   const secure = publicUrl.startsWith('https://');
-  const codes = new Map();    // one-time link code -> exp
-  const grants = new Map();   // cookie value -> exp  (authorizes one hand-off)
+  const grants = new Map();   // cookie value -> { id: pending connection, exp }
 
-  linkMaker = () => {
-    const code = crypto.randomBytes(18).toString('base64url');
-    codes.set(code, Date.now() + LINK_TTL_MS);
-    return `${publicUrl}/hs/connect?c=${code}`;
-  };
-
-  setInterval(() => {
-    const t = Date.now();
-    for (const [k, exp] of codes) if (exp < t) codes.delete(k);
-    for (const [k, exp] of grants) if (exp < t) grants.delete(k);
-  }, 60 * 1000).unref();
+  setInterval(() => { for (const [k, g] of grants) if (g.exp < Date.now()) grants.delete(k); }, 60 * 1000).unref();
 
   const grantOf = req => {
-    const g = readCookie(req, COOKIE);
-    return g && grants.get(g) > Date.now() ? g : null;
+    const k = readCookie(req, COOKIE), g = k && grants.get(k);
+    return g && g.exp > Date.now() ? { ...g, key: k } : null;
   };
 
   app.get('/hs/connect', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const code = String(req.query.c || '');
-    if (code) {
-      const exp = codes.get(code);
-      codes.delete(code); // one-time
-      if (!exp || exp < Date.now()) return res.status(400).type('html').send(page('Link expired', '<p>This link expired or was already used. Ask Claude to run <b>login</b> again for a fresh one.</p>'));
-      const grant = crypto.randomBytes(24).toString('base64url');
-      grants.set(grant, Date.now() + LINK_TTL_MS);
-      res.setHeader('Set-Cookie', `${COOKIE}=${grant}; Path=/hs; Max-Age=${LINK_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
-      return res.redirect(302, '/hs/connect'); // drop the code from the address bar / history
+    const id = String(req.query.p || '');
+    if (id) {
+      if (!isPending(id)) return res.status(400).type('html').send(page('Link expired', '<p>Go back to your app and connect again.</p>'));
+      const key = crypto.randomBytes(24).toString('base64url');
+      grants.set(key, { id, exp: Date.now() + LINK_TTL_MS });
+      res.setHeader('Set-Cookie', `${COOKIE}=${key}; Path=/hs; Max-Age=${LINK_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
+      return res.redirect(302, '/hs/connect'); // drop the id from the address bar
     }
-    if (!grantOf(req)) return res.status(400).type('html').send(page('Link expired', '<p>Open the sign-in link from Claude first. Ask Claude to run <b>login</b> for a fresh one.</p>'));
+    if (!grantOf(req)) return res.status(400).type('html').send(page('Link expired', '<p>Go back to your app and connect again.</p>'));
     res.type('html').send(connectPage(bookmarkletFor(publicUrl)));
   });
 
@@ -84,18 +62,18 @@ function mountRemoteLogin(app, { publicUrl }) {
   app.post('/hs/receive', express.json({ limit: '4kb' }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const grant = grantOf(req);
-    if (!grant) return res.status(403).json({ ok: false, error: 'This hand-off isn\'t authorized. Open the sign-in link from Claude first (it lasts 15 minutes), then tap the bookmark again.' });
+    if (!grant) return res.status(403).json({ ok: false, error: 'This connection expired. Go back to your app, connect again, then tap the bookmark.' });
     const token = String(req.body?.token || '').trim();
     if (!/^[A-Za-z0-9._-]{10,200}$/.test(token)) return res.status(400).json({ ok: false, error: 'No HouseSigma session found. Sign in on housesigma.com, then tap the bookmark again.' });
     try {
       const ua = String(req.body?.ua || req.headers['user-agent'] || '').slice(0, 400);
-      const s = await getSession({ access_token: token, ua: ua || undefined }); // same browser that signed in
-      grants.delete(grant);
+      const redirect = await finishWithToken(grant.id, token, ua || undefined); // same browser that signed in
+      grants.delete(grant.key);
       res.setHeader('Set-Cookie', `${COOKIE}=; Path=/hs; Max-Age=0; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
-      res.json({ ok: true, as: [s.user?.name, s.user?.email].filter(Boolean).join(' · ') || 'your account' });
+      res.json({ ok: true, redirect });
     } catch (e) {
       const anon = /anonymous/i.test(e.message);
-      res.status(400).json({ ok: false, error: anon ? 'HouseSigma says you\'re not signed in there yet. Sign in on housesigma.com, then tap the bookmark again.' : `HouseSigma rejected that session (${e.message}).` });
+      res.status(400).json({ ok: false, error: anon ? 'HouseSigma says you\'re not signed in there yet. Sign in on housesigma.com, then tap the bookmark again.' : e.message });
     }
   });
 }
@@ -113,6 +91,7 @@ ol{padding-left:20px;margin:0 0 12px}li{margin:4px 0}b{color:var(--fg)}
 .btn.alt{background:transparent;color:var(--accent);border:1px solid var(--line);margin-top:8px}
 .bm{display:inline-block;padding:8px 12px;border:1px dashed var(--accent);border-radius:8px;color:var(--accent);text-decoration:none;font-weight:600}
 details{border-top:1px solid var(--line);margin-top:20px;padding-top:12px}summary{cursor:pointer;font-weight:600}
+label{display:block;margin:0 0 12px;font-size:14px;color:var(--mute)}input{display:block;width:100%;margin-top:4px;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:transparent;color:var(--fg);font-size:16px}a{color:var(--accent)}a.btn{color:#fff}.note{font-size:13px;margin-top:14px}
 .ok{color:var(--ok)}.err{color:var(--err)}`;
 
 function page(title, body) {
@@ -123,7 +102,7 @@ function page(title, body) {
 
 function connectPage(bookmarklet) {
   return page('Connect HouseSigma', `
-<p>This link is good for 15 minutes.</p>
+<p>For accounts that use Google and have no HouseSigma password. You have 10 minutes.</p>
 <ol>
 <li>Open HouseSigma and sign in the way you normally do.</li>
 <li>While you're on housesigma.com, tap your <b>Send to MCP</b> bookmark.</li>
@@ -163,11 +142,11 @@ function receivePage() {
   try {
     const r = await fetch('/hs/receive', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t, ua: navigator.userAgent }) });
     const j = await r.json();
-    if (j.ok) { h1.textContent = 'Connected'; msg.className = 'ok'; msg.textContent = 'Signed in as ' + j.as + '. You can close this window.'; }
+    if (j.ok) { h1.textContent = 'Connected'; msg.className = 'ok'; msg.textContent = 'Taking you back…'; location.replace(j.redirect); }
     else { h1.textContent = 'Not connected'; msg.className = 'err'; msg.textContent = j.error; }
   } catch (e) { h1.textContent = 'Not connected'; msg.className = 'err'; msg.textContent = 'Could not reach the server: ' + e.message; }
 })();
 </script>`);
 }
 
-module.exports = { mountRemoteLogin, makeLink, bookmarkletFor };
+module.exports = { mountRemoteLogin, bookmarkletFor, page, esc };

@@ -22,22 +22,20 @@ claude mcp add housesigma -- node ~/Desktop/housesigma-mcp/bin/stdio.js
 
 **Claude Desktop**: `npm run pack` -> double-click `housesigma-mcp-<version>.mcpb`.
 
-**Remote (Railway)**: connects like a normal connector. Paste the URL, click Connect, type your password.
+**Remote (Railway)**: anyone you allow connects like any other connector. Paste `https://<domain>/mcp`, click
+Connect, and sign in with a HouseSigma account. Each account has its own session, searches, cache and limits.
 
 1. New Railway service from this GitHub repo. `railway.json` sets the start command (`node bin/http.js`)
    and the `/health` check. Leave app sleeping off: pulls run for up to ~30 min inside the process.
 2. Add a volume mounted at `/data`.
-3. Variables: `MCP_PASSWORD` (long, random), `HS_DATA_DIR=/data`, optionally `MCP_BEARER` (fixed token for
-   headless clients like OpenClaw) and `HS_ACCESS_TOKEN`. `PUBLIC_URL` defaults to Railway's public domain;
-   set it if you use a custom domain.
+3. Variables: `HS_DATA_DIR=/data` and `HS_ALLOWED_ACCOUNTS` (`*` for any HouseSigma account, or a comma-separated
+   list of emails; unset allows only the account the server was already signed in to). Optional: `MCP_BEARER` with
+   `MCP_BEARER_ACCOUNT` for headless clients, `PUBLIC_URL` for a custom domain. `MCP_PASSWORD` is no longer used.
 4. Generate a public domain in Railway's networking settings.
-5. claude.ai / Claude Desktop: Settings → Connectors → add custom connector → `https://<domain>/mcp` → Connect.
-   Headless: send `Authorization: Bearer <MCP_BEARER>` to `https://<domain>/mcp`.
-6. HouseSigma sign-in can't open a browser on a server: run `login` locally, copy `token` from
-   `data/session.json`, and call the remote `login` tool with `access_token` once (or set `HS_ACCESS_TOKEN`).
 
-Sign-ins are kept in `data/oauth.json` (token hashes only), so redeploys don't disconnect you.
-Changing `MCP_PASSWORD` doesn't sign out existing connections; delete `oauth.json` to do that.
+HouseSigma has no OAuth, so the sign-in page passes the password to HouseSigma once and never stores it. The session
+token that comes back is kept in `data/users/<id>/session.json`; treat the volume as sensitive. Accounts that only
+use Google can set a password on HouseSigma, or use the bookmark route linked from the sign-in page.
 
 ## First use
 
@@ -56,9 +54,11 @@ lasts 7 days and is refreshed automatically. If Google refuses the automated win
 | `pulls` | read | Progress of background pulls (`search_listings all:true`): rows written, ETA, CSV path; cancel. |
 | `lookup_filters` | read | House type codes, statuses, days buckets. |
 | `get_listing` | read | Detail + listing history + estimate + facts (+ rooms, schools, stats, photos, popularity, raw). 24h cache. |
+| `get_listings` | read | Short rows for up to 30 listings at once, by id or URL. Falls back to one basic lookup each if the batch endpoint is failing. |
 | `get_photos` | read | Photo URLs; `download:true` saves to `data/photos/<id>/`. |
 | `get_comparables` | read | Nearby rent / sale / sold with chart. |
 | `market_stats` | read | trend (summary + monthly chart), rent_ratio, price_growth, demographic. |
+| `listing_trend` | read | Leased / sold / delisted per month for any search filters, with year-over-year and busiest / slowest month. |
 | `my_saved` | read | Watchlists, watched, polygons, saved filters, recent, notes. |
 | `update_watchlist` | write (own account) | watch / unwatch / add_to_list / remove_from_list / note. |
 | `track_search` | local | save / list / delete named searches. |

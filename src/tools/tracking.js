@@ -51,9 +51,9 @@ function register(server, province) {
     if (!names.length) return { note: 'No tracked searches. Use track_search action:save first.' };
     const results = {};
     const csvRows = [];
-    for (const name of names) {
+    await Promise.all(names.map(async name => {
       const s = all[name];
-      if (!s) { results[name] = { error: 'not tracked' }; continue; }
+      if (!s) { results[name] = { error: 'not tracked' }; return; }
       try {
         const r = await runSearchStable(api, s.query, province);
         const prev = snapshots.get(name);
@@ -72,7 +72,7 @@ function register(server, province) {
         csvRows.push(...d.added.map(x => ({ search: name, change: 'new', ...x })), ...d.price_changed.map(x => ({ search: name, change: 'price', ...x })), ...d.removed.map(x => ({ search: name, change: 'removed', ...x })));
         if (!p.dry_run) snapshots.put(name, r.rows);
       } catch (e) { results[name] = { error: e.message }; }
-    }
+    }));
     return maybeCsv({ checked: new Date().toISOString().slice(0, 16).replace('T', ' '), dry_run: p.dry_run || undefined, results }, csvRows, p, 'whats_new', p.name || 'all');
   }));
 }
