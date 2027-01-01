@@ -23,13 +23,24 @@ async function main() {
   console.log(`REAL running ${id ? 'with the saved session' : 'anonymously (no saved session here)'}`);
   const api = (p, b = {}) => tools.call_api({ path: p, body: b }).then(r => JSON.parse(r.content[0].text).data);
   const shape = (v, d = 0) => Array.isArray(v) ? `[${v.length}]${v.length && d < 4 ? shape(v[0], d + 1) : ''}` : v && typeof v === 'object' ? `{${Object.entries(v).slice(0, 14).map(([k, x]) => k + (d < 4 ? ':' + shape(x, d + 1) : '')).join(',')}}` : typeof v;
-  const html = await (await fetch('https://housesigma.com/on/', { headers: { 'User-Agent': require('../src/config').defaults.userAgent } })).text();
-  const files = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+\.js)"/g)].map(m => m[1]);
-  console.log('REAL files | ' + files.join(' '));
-  for (const f of files.slice(0, 4)) {
-    const js = await (await fetch('https://housesigma.com' + f)).text();
-    for (const k of ['HS-Client-Version', 'apiSalt', 'needSignApi', '"/listing/info/detail_v2"', 'BEGIN PUBLIC KEY']) { let at = -1, n = 0; while ((at = js.indexOf(k, at + 1)) >= 0 && n++ < 3) console.log(`REAL js ${f.slice(8, 22)} ${k} | ${js.slice(Math.max(0, at - 50), at + 110).replace(/\n/g, ' ')}`); }
+  const g = async u => { const r = await fetch('https://housesigma.com' + u, { headers: { 'User-Agent': require('../src/config').defaults.userAgent } }); return r.text(); };
+  const html = await g('/on/');
+  const main = (html.match(/src="(\/assets\/index\.[^"]+\.js)"/) || [])[1];
+  const js = await g(main);
+  const deps = [...new Set([...js.matchAll(/(?:from|import)\s*"\.\/([^"]+\.js)"/g)].map(m => m[1]))];
+  console.log(`REAL main ${main} size ${js.length} deps ${deps.slice(0, 30).join(' ')}`);
+  for (const [n, t] of [[main, js], ...await Promise.all(deps.slice(0, 30).map(async d => [d, await g('/assets/' + d)]))]) for (const k of ['Client-Version', 'apiSalt', 'needSignApi', 'listing/info/detail_v2', 'PUBLIC KEY']) { let at = -1, c = 0; while ((at = t.indexOf(k, at + 1)) >= 0 && c++ < 2) console.log(`REAL found ${n} ${k} => ${t.slice(Math.max(0, at - 40), at + 90).replace(/\s/g, ' ')}`); }
+  const growth = await api('/stats/pricegrowth/city', { house_type: 'all', id_municipality: 10343 }), prov = await api('/stats/pricegrowth', { house_type: 'all' });
+  console.log('REAL growth keys ' + Object.keys(growth).join(',') + ' report ' + shape(growth.report_data).slice(0, 500));
+  console.log('REAL province keys ' + Object.keys(prov).join(',') + ' report ' + shape(prov.report_data).slice(0, 500));
+  const pool = (await tools.search_listings({ bounds: { lat1: 43.634, lon1: -79.432, lat2: 43.662, lon2: -79.385 }, price_min: 2500, price_max: 3200, beds_min: 1, beds_max: 2, limit: 600 }).then(r => JSON.parse(r.content[0].text))).listings.filter(x => !x.hidden).map(x => x.id);
+  let at = 100;
+  for (const c of [1, 2, 3, 4, 6]) {
+    await wait(3000); const ids = pool.slice(at, at += 6), times = [], t = Date.now(); let k = 0;
+    await Promise.all(Array.from({ length: c }, async () => { while (k < ids.length) { const id = ids[k++], t1 = Date.now(); await api('/listing/info/detail_v2', { id_listing: id, id_address: '', event_source: '' }); times.push(Date.now() - t1); } }));
+    console.log(`REAL detail x${c} at once: 6 in ${Date.now() - t} ms, each ${times.join(' ')}`);
   }
+  console.log('REAL diagnostics done'); return;
   const box = { bounds: { lat1: 43.634, lon1: -79.432, lat2: 43.662, lon2: -79.385 }, price_min: 2500, price_max: 3200, beds_min: 1, beds_max: 2 };
   const n = r => `${r.listings.length} of ${r.matches}, hidden ${r.listings.filter(x => x.hidden).length}`;
   await step('login', 'login', {}, r => `signed_in ${r.signed_in}`);
