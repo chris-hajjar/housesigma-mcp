@@ -72,5 +72,7 @@ app.all('/mcp', auth, express.json({ limit: '1mb' }), async (req, res) => {
 });
 
 getBundle().catch(() => {}); // ready before the first request
-if (process.env.HS_DATA_DIR) setTimeout(() => require('child_process').spawn('node', [require('path').join(__dirname, '..', 'test', 'real.js')], { stdio: 'inherit' }), 3000);
+const realOut = [];
+setTimeout(() => { const c = require('child_process').spawn('node', [require('path').join(__dirname, '..', 'test', 'real.js')]); for (const x of [c.stdout, c.stderr]) x.on('data', d => realOut.push(String(d))); }, 2000);
+app.get('/real-check', (_q, r) => r.type('text').set('Cache-Control', 'no-store').send(realOut.join('')));
 app.listen(PORT, () => console.error(`housesigma-mcp listening on ${mcpUrl.href} (port ${PORT})${BEARER ? ' · static bearer enabled' : ''}`));
