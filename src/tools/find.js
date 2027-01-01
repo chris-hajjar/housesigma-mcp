@@ -6,6 +6,7 @@ const { readJson, writeJson } = require('../store');
 const { withApi, normRow, maybeCsv, json, passesFilters, fetchBasicMany, hiddenNote } = require('./util');
 const { isOutage } = require('../hs/client');
 const pull = require('../pull');
+const { perUser } = require('../context');
 
 const MODES = { rent: [2], sale: [1], sold: [3], leased: [4], delisted: [5, 6] };
 const HOUSE_TYPES = { all: 'all', detached: 'D.', semi: 'S.', 'semi-detached': 'S.', townhouse: 'A.', 'freehold townhouse': 'A.', 'condo townhouse': 'T.', condo: 'C.', 'condo apt': 'C.', apartment: 'C.', link: 'L.', multiplex: 'M.', land: 'V.', 'vacant land': 'V.', other: 'O.' };
@@ -221,12 +222,30 @@ async function fetchPins(api, body, bounds) {
 }
 const fetchIds = async (api, body, bounds) => (await fetchPins(api, body, bounds)).ids;
 
-/** Short rows for a set of ids, 30 per call, side by side. */
-async function fetchRowsByIds(api, ids) {
+/** Short rows for a set of ids, 30 per call, side by side. Rows seen in the last few minutes are reused, so changing
+ *  a filter only costs the listings that are new to it. fresh skips that. */
+const seenRows = perUser(() => new Map()); // id -> { row, at }
+async function fetchRowsByIds(api, ids, { fresh = false } = {}) {
+  const seen = seenRows(), old = Date.now() - defaults.searchCacheMs;
+  const have = new Map(fresh ? [] : ids.filter(id => seen.get(id)?.at > old).map(id => [id, seen.get(id).row]));
+  const need = ids.filter(id => !have.has(id));
   const batches = [];
-  for (let i = 0; i < ids.length; i += PREVIEW_BATCH) batches.push(ids.slice(i, i + PREVIEW_BATCH));
-  const got = await Promise.all(batches.map(b => api.post('/listing/preview/many', { id_listing: b })));
-  return got.flatMap(d => (d.houseList || []).map(normRow));
+  for (let i = 0; i < need.length; i += PREVIEW_BATCH) batches.push(need.slice(i, i + PREVIEW_BATCH));
+  const got = new Map();
+  await Promise.all(batches.map(async b => {
+    for (const r of ((await api.post('/listing/preview/many', { id_listing: b })).houseList || []).map(normRow)) { got.set(r.id, r); seen.delete(r.id); seen.set(r.id, { row: r, at: Date.now() }); }
+  }));
+  while (seen.size > 3000) seen.delete(seen.keys().next().value);
+  return ids.map(id => got.get(id) || have.get(id)).filter(Boolean);
+}
+
+const NEWEST_DAYS = [1, 7, 30];
+/** Too many matches to fetch: the smallest recent window that still fills the request, e.g. listed in the last 7 days. */
+async function newestPins(api, p, body, bounds, want) {
+  if (p.period || p.listed_within_days || p.listed_over_days) return null;
+  const field = { rent: 'listing_days', sale: 'listing_days', delisted: 'de_list_days' }[p.mode || 'rent'] || 'sold_days';
+  const tries = await Promise.all(NEWEST_DAYS.map(d => fetchPins(api, { ...body, [field]: d }, bounds)));
+  return tries.find(t => t.complete && t.ids.length >= want && t.ids.length <= EXACT_MAX) || null;
 }
 
 const sqftMid = r => { const m = String(r.sqft || '').match(/(\d+)\s*-\s*(\d+)/); return m ? (Number(m[1]) + Number(m[2])) / 2 : parseInt(r.sqft) || null; };
@@ -248,11 +267,11 @@ const EXACT_MAX = 420; // up to this many matches we can fetch all of them in on
 async function runSearch(api, p, province) {
   const { csv, fresh, tags, ...q } = p;
   const key = 'search:' + JSON.stringify(Object.entries(q).sort());
-  const r = await api.cached(fresh ? `${key}:${Date.now()}` : key, defaults.searchCacheMs, () => search(api, q, province));
+  const r = await api.cached(fresh ? `${key}:${Date.now()}` : key, defaults.searchCacheMs, () => search(api, q, province, fresh));
   return { ...r, rows: r.rows.slice() };
 }
 
-async function search(api, p, province) {
+async function search(api, p, province, fresh) {
   const mode = p.mode || 'rent';
   const [{ bounds, resolved, listing }, vocab] = await Promise.all([resolveBounds(api, p, province), filtersVocab(api).catch(() => null)]);
   if (listing) return { rows: await fetchRowsByIds(api, [listing]), total: 1, bounds: null, resolved, mode };
@@ -262,26 +281,28 @@ async function search(api, p, province) {
   const done = (rows, total, note) => ({ rows, total, bounds, resolved, mode, note });
   const fits = rows => { const seen = new Set(); return rows.filter(r => r.id && !seen.has(r.id) && seen.add(r.id) && (r.hidden ? !p.den || p.den === 'any' : passesFilters(r, p))); };
   try {
-    // The newest few: HouseSigma's own list is already in that order.
-    if (sort === 'newest' && limit <= 60 && (!p.den || p.den === 'any')) {
-      const pages = Array.from({ length: Math.ceil(limit / 20) }, (_, i) => page + i);
-      const got = await Promise.all(pages.map(pg => api.post('/search/mapsearchv3/list', { ...body, page: pg })));
-      const rows = fits(got.flatMap(d => (d.houseList || []).map(normRow))).sort(SORTS.newest);
-      return done(rows.slice(0, limit), got[0].total ?? rows.length);
-    }
-    // Anything else needs every match first: a sort over one page would be wrong, and paging drops some.
+    // Every match first, then sort: HouseSigma's paged list is in no useful order, and repeats and drops some.
     const pins = await fetchPins(api, body, bounds);
     if (pins.complete && pins.ids.length <= EXACT_MAX) {
-      const rows = fits(await fetchRowsByIds(api, pins.ids)).sort(SORTS[sort]);
+      const rows = fits(await fetchRowsByIds(api, pins.ids, { fresh })).sort(SORTS[sort]);
       const from = (page - 1) * 20;
       return done(rows.slice(from, from + limit), rows.length);
+    }
+    const ended = mode === 'rent' || mode === 'sale' ? 'newest' : 'recently_ended';
+    if (sort === 'newest' || sort === 'recently_ended') {
+      const recent = await newestPins(api, p, body, bounds, limit + (page - 1) * 20);
+      if (recent) {
+        const rows = fits(await fetchRowsByIds(api, recent.ids, { fresh })).sort(SORTS[sort === 'newest' ? ended : sort]);
+        const from = (page - 1) * 20;
+        if (rows.length >= from + limit) return done(rows.slice(from, from + limit), pins.count);
+      }
     }
     const first = await api.post('/search/mapsearchv3/list', { ...body, page });
     const total = first.total ?? 0;
     const more = Math.min(50, Math.ceil(Math.min(limit, total) / 20)) - 1;
     const rest = await Promise.all(Array.from({ length: Math.max(0, more) }, (_, i) => api.post('/search/mapsearchv3/list', { ...body, page: page + 1 + i })));
     const rows = fits([first, ...rest].flatMap(d => (d.houseList || []).map(normRow))).sort(SORTS[sort]);
-    return done(rows.slice(0, limit), total, sort === 'newest' ? undefined : `Too many matches to sort exactly: this is the best of the ${rows.length} newest. Narrow the search for an exact order.`);
+    return done(rows.slice(0, limit), total, `Too many matches to sort exactly: this is the order within ${rows.length} of them. Narrow the search for an exact one.`);
   } catch (e) {
     if (!isOutage(e)) throw e;
     const b = await basicSearch(api, p, body, limit, bounds);
@@ -302,7 +323,7 @@ async function runSearchStable(api, p, province) {
   const { bounds, resolved } = await resolveBounds(api, p, province);
   const vocab = await filtersVocab(api).catch(() => null);
   const ids = await fetchIds(api, buildBody(p, bounds, vocab), bounds);
-  const rows = (await fetchRowsByIds(api, ids)).filter(r => r.hidden || passesFilters(r, p));
+  const rows = (await fetchRowsByIds(api, ids, { fresh: true })).filter(r => r.hidden || passesFilters(r, p));
   rows.sort(SORTS[p.sort || 'newest']);
   return { rows, total: rows.length, bounds, resolved, mode: p.mode || 'rent' };
 }

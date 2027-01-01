@@ -58,10 +58,10 @@ const defaults = {
   userAgent:
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
   // Pacing per account: a short burst goes straight out, a few at a time, like a page load on the site.
-  // Past the burst (long pulls) it settles to about one request per spacingMs.
-  burst: 14,
+  // Past the burst it settles to one request per spacingMs. Background pulls take one slot at a time.
+  burst: 40,
   parallel: 6,
-  spacingMs: 1100,
+  spacingMs: 600,
   dailyCap: 3000,             // requests per local day; raise with HS_DAILY_CAP
   timeoutMs: 15000,
   listingCacheMs: 60 * 60 * 1000,
