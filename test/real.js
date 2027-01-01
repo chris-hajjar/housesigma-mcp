@@ -20,7 +20,9 @@ async function step(label, name, args, show) {
   return j;
 }
 async function main() {
-  if (!id) return console.log('REAL no saved session');
+  console.log(`REAL running ${id ? 'with the saved session' : 'anonymously (no saved session here)'}`);
+  const t0 = Date.now();
+  await require('../src/hs/session').passwordSignIn({ login: 'nobody@example.com', pass: 'not-a-password' }).then(() => console.log('REAL sign-in: accepted?!'), e => console.log(`REAL sign-in with a made-up account: ${Date.now() - t0} ms | rejected ${!!e.rejected} | ${e.message}`));
   const box = { bounds: { lat1: 43.634, lon1: -79.432, lat2: 43.662, lon2: -79.385 }, price_min: 2500, price_max: 3200, beds_min: 1, beds_max: 2 };
   const n = r => `${r.listings.length} of ${r.matches}, hidden ${r.listings.filter(x => x.hidden).length}`;
   await step('login', 'login', {}, r => `signed_in ${r.signed_in}`);
@@ -52,4 +54,5 @@ async function main() {
   await step('api', 'call_api', { path: '/listing/info/popularity', body: { id_listing: some[0] } }, r => !!r.data);
   console.log('REAL done');
 }
+if (!id) process.env.HS_ALLOW_ANON = '1';
 withUser(id || '', main).catch(e => console.log('REAL failed', e.message));
