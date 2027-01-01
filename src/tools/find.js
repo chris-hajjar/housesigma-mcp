@@ -277,7 +277,10 @@ async function search(api, p, province, fresh) {
   if (listing) return { rows: await fetchRowsByIds(api, [listing]), total: 1, bounds: null, resolved, mode };
   if (mode === 'precon') return precon(api, bounds, p, resolved);
   const body = buildBody(p, bounds, vocab);
-  const limit = p.limit || 50, page = p.page || 1, sort = p.sort || 'newest';
+  const limit = p.limit || 50, page = p.page || 1;
+  // For homes that are gone, "newest" means the latest to lease or sell, not the quickest.
+  const active = mode === 'rent' || mode === 'sale';
+  const sort = !active && (p.sort || 'newest') === 'newest' ? 'recently_ended' : p.sort || 'newest';
   const done = (rows, total, note) => ({ rows, total, bounds, resolved, mode, note });
   const fits = rows => { const seen = new Set(); return rows.filter(r => r.id && !seen.has(r.id) && seen.add(r.id) && (r.hidden ? !p.den || p.den === 'any' : passesFilters(r, p))); };
   try {
@@ -288,11 +291,10 @@ async function search(api, p, province, fresh) {
       const from = (page - 1) * 20;
       return done(rows.slice(from, from + limit), rows.length);
     }
-    const ended = mode === 'rent' || mode === 'sale' ? 'newest' : 'recently_ended';
     if (sort === 'newest' || sort === 'recently_ended') {
       const recent = await newestPins(api, p, body, bounds, limit + (page - 1) * 20);
       if (recent) {
-        const rows = fits(await fetchRowsByIds(api, recent.ids, { fresh })).sort(SORTS[sort === 'newest' ? ended : sort]);
+        const rows = fits(await fetchRowsByIds(api, recent.ids, { fresh })).sort(SORTS[sort]);
         const from = (page - 1) * 20;
         if (rows.length >= from + limit) return done(rows.slice(from, from + limit), pins.count);
       }

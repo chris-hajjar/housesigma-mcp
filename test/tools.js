@@ -5,7 +5,7 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const DIR = process.env.HS_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hst-'));
 const test = require('node:test'), assert = require('node:assert');
 const LAG = 350, N = 356, B = { lat1: 43.64, lon1: -79.41, lat2: 43.65, lon2: -79.39 };
-const listing = i => ({ id_listing: `L${i}`, address: `${i} - 1 Test St`, price_int: 2500 + (i * 37) % 700, price: '1', bedroom_string: i % 2 ? '1+1' : '2', washroom: 1, parking: { total: 0, text: i % 3 ? '-' : 'Underground 1 garage' }, house_area: { area: '700-799' }, house_type_name: 'Condo', list_days: i, date_start: '2026-12-01', list_status: { text: 'For Lease' }, map: { lat: 43.645, lon: -79.4 }, community_name: 'C', municipality_name: 'Toronto' });
+const listing = i => ({ id_listing: `L${i}`, address: `${i} - 1 Test St`, price_int: 2500 + (i * 37) % 700, price: '1', bedroom_string: i % 2 ? '1+1' : '2', washroom: 1, parking: { total: 0, text: i % 3 ? '-' : 'Underground 1 garage' }, house_area: { area: '700-799' }, house_type_name: 'Condo', list_days: i, date_start: '2026-12-01', date_end_days: 1000 - i, list_status: { text: 'For Lease' }, map: { lat: 43.645, lon: -79.4 }, community_name: 'C', municipality_name: 'Toronto' });
 const ALL = Array.from({ length: N }, (_, i) => listing(i));
 test('the app version is found behind a loader file', async () => {
   const real = global.fetch;
@@ -25,11 +25,12 @@ global.fetch = async (url, o = {}) => {
   if (p === '/search/mapsearchv3/list') return ok({ total: N, houseList: ALL.slice((b.page - 1) * 20, b.page * 20) });
   if (p === '/search/mapsearchv3/listing') {
     if (b.price?.[0] === 1) { const d = b.listing_days; return ok({ list: [{ count: d ? d * 20 : 5000, ids: d ? ALL.filter(x => x.list_days < d * 20).map(x => x.id_listing) : ['L1'], location: { lat: 43.645, lon: -79.4 } }] }); }
+    if (b.list_type[0] === 4 && b.price?.[0] === 2) return ok({ list: [{ count: 9, ids: ALL.slice(0, 9).map(x => x.id_listing), location: { lat: 43.645, lon: -79.4 } }] });
     if (b.list_type[0] === 4) return ok({ list: [{ count: perDay * b.sold_days, ids: [], location: { lat: 43.645, lon: -79.4 } }, { count: 999, ids: [], location: { lat: 43.7, lon: -79.4 } }] });
     const some = b.description ? ALL.slice(0, 5) : ALL;
     return ok({ list: [{ count: some.length, ids: some.map(x => x.id_listing), location: { lat: 43.645, lon: -79.4 } }, { count: 1, ids: ['OUTSIDE'], location: { lat: 43.7, lon: -79.4 } }] });
   }
-  if (p === '/listing/preview/many') { assert.ok(b.id_listing.length <= 30); return ok({ houseList: b.id_listing.map(id => ALL[Number(id.slice(1))]) }); }
+  if (p === '/listing/preview/many') { assert.ok(b.id_listing.length <= 30); return ok({ houseList: b.id_listing.map(id => ({ ...ALL[Number(id.slice(1))], ...(srv.gone ? { date_end: '2026-12-20', list_status: { text: 'Leased' } } : {}) })) }); }
   if (p === '/listing/info/detail_v2') return ok({ house: ALL[Number(b.id_listing.slice(1))], key_facts_v2: { description1: { value: 'Gas range' } } });
   if (p === '/listing/nearby/rent') return ok({ nearby: [], house: ALL[Number(b.id_listing.slice(1))] });
   if (p === '/stats/pricegrowth/city') return ok({ report_data: { title: 'Toronto', data: [{ i: 1 }] } });
@@ -107,6 +108,12 @@ test('listing_trend counts each month, inside the box only', async () => {
   for (const m of r.monthly) { const [y, mo] = m.month.split('-'); assert.equal(m.count, perDay * new Date(Date.UTC(y, mo, 0)).getUTCDate(), m.month); }
   assert.ok('vs_year_before_pct' in r.monthly[12]);
   console.log(`# 13-month trend ${r.ms} ms`);
+});
+test('leased homes come latest first, not quickest first', async () => {
+  srv.gone = true;
+  const r = await run('search_listings', { bounds: B, price_min: 2, mode: 'leased', limit: 5, fresh: true });
+  srv.gone = false;
+  assert.deepEqual(r.listings.map(x => x.ended_days_ago), [992, 993, 994, 995, 996]);
 });
 test('King West is in Toronto, for search and for stats', async () => {
   assert.match((await run('search_listings', { where: 'King West', limit: 2 })).area, /King West, Toronto/);

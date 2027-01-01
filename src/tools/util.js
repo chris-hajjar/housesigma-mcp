@@ -87,7 +87,7 @@ function parkingOf(p) {
 function normRow(r) {
   if (!r || !r.id_listing) return r;
   const status = r.list_status?.text || null;
-  if (isMasked(r)) return { id: r.id_listing, status: status || undefined, hidden: true, listed: clean(r.date_start) || undefined, days_on_market: r.list_days ?? undefined, lat: r.map?.lat, lon: r.map?.lon, url: listingUrl(r) };
+  if (isMasked(r)) return { id: r.id_listing, status: status || undefined, hidden: true, listed: clean(r.date_start) || undefined, days_on_market: r.list_days ?? undefined, ended_days_ago: r.date_end_days || undefined, lat: r.map?.lat, lon: r.map?.lon, url: listingUrl(r) };
   const closed = !!r.date_end || /sold|leased|expired|terminated|suspended|de-?listed/i.test(status || '');
   const sold = /sold|leased/i.test(status || '');
   const asking = r.price_int ?? num(clean(r.price));
