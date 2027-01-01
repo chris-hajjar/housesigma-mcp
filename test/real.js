@@ -12,7 +12,7 @@ const tools = {};
 for (const f of ['session_tool', 'find', 'listing', 'market', 'account', 'tracking']) require(`../src/tools/${f}`).register({ registerTool: (n, _d, fn) => { tools[n] = fn; } }, 'ON');
 const wait = ms => new Promise(r => setTimeout(r, ms));
 async function step(label, name, args, show) {
-  await wait(4000); // let the burst refill, as between questions
+  await wait(1500); // let the burst refill, as between questions
   const t = Date.now();
   let j; try { j = JSON.parse((await tools[name](args)).content[0].text); } catch (e) { j = { error: e.message }; }
   let s; try { s = j.error ? `ERROR ${j.error}` : show(j); } catch (e) { s = `BAD ANSWER ${e.message}`; }
@@ -21,8 +21,15 @@ async function step(label, name, args, show) {
 }
 async function main() {
   console.log(`REAL running ${id ? 'with the saved session' : 'anonymously (no saved session here)'}`);
-  const t0 = Date.now();
-  await require('../src/hs/session').passwordSignIn({ login: 'nobody@example.com', pass: 'not-a-password' }).then(() => console.log('REAL sign-in: accepted?!'), e => console.log(`REAL sign-in with a made-up account: ${Date.now() - t0} ms | rejected ${!!e.rejected} | ${e.message}`));
+  const api = (p, b = {}) => tools.call_api({ path: p, body: b }).then(r => JSON.parse(r.content[0].text).data);
+  const shape = (v, d = 0) => Array.isArray(v) ? `[${v.length}]${v.length && d < 4 ? shape(v[0], d + 1) : ''}` : v && typeof v === 'object' ? `{${Object.entries(v).slice(0, 14).map(([k, x]) => k + (d < 4 ? ':' + shape(x, d + 1) : '')).join(',')}}` : typeof v;
+  const html = await (await fetch('https://housesigma.com/on/', { headers: { 'User-Agent': require('../src/config').defaults.userAgent } })).text();
+  const files = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+\.js)"/g)].map(m => m[1]);
+  console.log('REAL files | ' + files.join(' '));
+  for (const f of files.slice(0, 4)) {
+    const js = await (await fetch('https://housesigma.com' + f)).text();
+    for (const k of ['HS-Client-Version', 'apiSalt', 'needSignApi', '"/listing/info/detail_v2"', 'BEGIN PUBLIC KEY']) { let at = -1, n = 0; while ((at = js.indexOf(k, at + 1)) >= 0 && n++ < 3) console.log(`REAL js ${f.slice(8, 22)} ${k} | ${js.slice(Math.max(0, at - 50), at + 110).replace(/\n/g, ' ')}`); }
+  }
   const box = { bounds: { lat1: 43.634, lon1: -79.432, lat2: 43.662, lon2: -79.385 }, price_min: 2500, price_max: 3200, beds_min: 1, beds_max: 2 };
   const n = r => `${r.listings.length} of ${r.matches}, hidden ${r.listings.filter(x => x.hidden).length}`;
   await step('login', 'login', {}, r => `signed_in ${r.signed_in}`);
@@ -46,6 +53,9 @@ async function main() {
   await step('market stats', 'market_stats', { place: 'King West', house_type: 'C.', months: 3 }, r => `${r.place}, ${r.monthly.length} months`);
   await step('rent ratio', 'market_stats', { kind: 'rent_ratio' }, r => `${JSON.stringify(r).length} chars`);
   await step('price growth', 'market_stats', { kind: 'price_growth', place: 'Toronto' }, r => r.tables.length);
+  console.log('REAL growth shape | ' + shape(await api('/stats/pricegrowth/city', { house_type: 'all', id_municipality: 10343 })));
+  console.log('REAL growth province shape | ' + shape(await api('/stats/pricegrowth', { house_type: 'all' })));
+  console.log('REAL demographic shape | ' + shape(await api('/stats/demographic', { id_listing: some[0] })));
   await step('demographic', 'market_stats', { kind: 'demographic', id: some[0] }, r => !!r.demographic);
   await step('all watched', 'my_saved', { kind: 'watched', all: true }, r => `${r.watched.length}, hidden ${r.watched.filter(x => x.hidden).length}`);
   await step('everything saved', 'my_saved', {}, r => Object.keys(r).join(','));
