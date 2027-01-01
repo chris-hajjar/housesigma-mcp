@@ -21,6 +21,7 @@ const { readJson, writeJson } = require('./store');
 const CAP = 4000;         // list endpoint's hard ceiling per box
 const PAGE = 20;
 const PREVIEW = 30;
+const PULL_GAP_MS = 900;
 const MIN_SPAN = 0.0015;  // ~150 m
 const jobs = {};                      // `${uid}/${pull id}` -> job
 const key = id => `${uid()}/${id}`;
@@ -54,6 +55,7 @@ function zoomFor(b) {
 }
 
 async function timed(job, fn) {
+  await new Promise(r => setTimeout(r, PULL_GAP_MS)); // pulls are background work: leave room for questions
   const t0 = Date.now();
   try { return await retryOnce(fn); } finally { const ms = Date.now() - t0; job.requests++; job.avgMs = job.avgMs ? job.avgMs * 0.8 + ms * 0.2 : ms; }
 }
@@ -90,18 +92,15 @@ async function denseIds(job, api, buildBody, filters, loc, count) {
 }
 
 async function writeRows(job, api, ids) {
-  const batches = [];
-  for (let i = 0; i < ids.length; i += PREVIEW) batches.push(i);
-  await Promise.all(batches.map(async i => {
-    if (job.status !== 'running') return;
+  for (let i = 0; i < ids.length && job.status === 'running'; i += PREVIEW) {
     const d = await timed(job, () => api.post('/listing/preview/many', { id_listing: ids.slice(i, i + PREVIEW) }));
     const rows = (d.houseList || []).map(normRow).filter(r => passesFilters(r, job.query));
-    if (!rows.length) return;
+    if (!rows.length) continue;
     const csv = toCsv(rows, job.columns);
     fs.appendFileSync(job.csv, job.rows === 0 ? csv : csv.split('\n').slice(1).join('\n') + '\n');
     job.rows += rows.length;
     for (const r of rows) job.written.add(r.id);
-  }));
+  }
 }
 
 async function run(job, api, buildBody, filters) {

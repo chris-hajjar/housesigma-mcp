@@ -18,6 +18,7 @@ global.fetch = async (url, o = {}) => {
   const ok = data => new Response(JSON.stringify({ status: true, data }));
   if (p === '/search/mapsearchv3/list') return ok({ total: N, houseList: ALL.slice((b.page - 1) * 20, b.page * 20) });
   if (p === '/search/mapsearchv3/listing') {
+    if (b.price?.[0] === 1) { const d = b.listing_days; return ok({ list: [{ count: d ? d * 20 : 5000, ids: d ? ALL.filter(x => x.list_days < d * 20).map(x => x.id_listing) : ['L1'], location: { lat: 43.645, lon: -79.4 } }] }); }
     if (b.list_type[0] === 4) return ok({ list: [{ count: perDay * b.sold_days, ids: [], location: { lat: 43.645, lon: -79.4 } }, { count: 999, ids: [], location: { lat: 43.7, lon: -79.4 } }] });
     const some = b.description ? ALL.slice(0, 5) : ALL;
     return ok({ list: [{ count: some.length, ids: some.map(x => x.id_listing), location: { lat: 43.645, lon: -79.4 } }, { count: 1, ids: ['OUTSIDE'], location: { lat: 43.7, lon: -79.4 } }] });
@@ -65,9 +66,18 @@ test('a short sorted search is sorted over everything, not one page', async () =
   const r = await run('search_listings', { ...Q, limit: 5, sort: 'price_asc' });
   assert.equal(r.listings[0].price, Math.min(...ALL.map(x => x.price_int)));
 });
-test('the default search is one round trip', async () => {
+test('changing a filter reuses what was just loaded', async () => {
+  const r = await run('search_listings', { ...Q, limit: 600, den: 'no' });
+  assert.equal(r.sent, 1); assert.equal(r.listings.length, N / 2);
+});
+test('a huge search still gives the newest first', async () => {
+  const r = await run('search_listings', { ...Q, price_min: 1, limit: 50 });
+  assert.equal(r.matches, 5000); assert.deepEqual(r.listings.map(x => x.days_on_market), Array.from({ length: 50 }, (_, i) => i));
+});
+test('the default search is two round trips at most', async () => {
   const r = await run('search_listings', { ...Q });
   assert.equal(r.listings.length, 50); assert.ok(r.ms < 2 * LAG + 150, `${r.ms} ms`);
+  assert.deepEqual(r.listings.map(x => x.days_on_market), Array.from({ length: 50 }, (_, i) => i));
 });
 test('tags mark listings without dropping the rest; den and parking are right', async () => {
   const r = await run('search_listings', { ...Q, limit: 600, den: 'yes', tags: ['gas stove'] });
