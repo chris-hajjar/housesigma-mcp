@@ -7,6 +7,11 @@ const test = require('node:test'), assert = require('node:assert');
 const LAG = 350, N = 356, B = { lat1: 43.64, lon1: -79.41, lat2: 43.65, lon2: -79.39 };
 const listing = i => ({ id_listing: `L${i}`, address: `${i} - 1 Test St`, price_int: 2500 + (i * 37) % 700, price: '1', bedroom_string: i % 2 ? '1+1' : '2', washroom: 1, parking: { total: 0, text: i % 3 ? '-' : 'Underground 1 garage' }, house_area: { area: '700-799' }, house_type_name: 'Condo', list_days: i, date_start: '2026-12-01', list_status: { text: 'For Lease' }, map: { lat: 43.645, lon: -79.4 }, community_name: 'C', municipality_name: 'Toronto' });
 const ALL = Array.from({ length: N }, (_, i) => listing(i));
+test('the app version is found behind a loader file', async () => {
+  const real = global.fetch;
+  global.fetch = async u => new Response(/\/on\/$/.test(u) ? '<script src="/assets/index.1a.js"></script>' : /index/.test(u) ? 'x(()=>import("./main.ca44.js"))' : 'a={apiSalt:b_,c:1};var d,b_="saltsalt1";h={"HS-Client-Version":"9.9.9"}');
+  try { const b = await require('../src/hs/bundle').getBundle({ force: true }); assert.equal(b.clientVersion, '9.9.9'); assert.equal(b.apiSalt, 'saltsalt1'); } finally { global.fetch = real; }
+});
 const srv = { calls: [], now: 0, peak: 0, status: 200 };
 const perDay = 2; // leases per day, for listing_trend
 global.fetch = async (url, o = {}) => {
@@ -14,6 +19,7 @@ global.fetch = async (url, o = {}) => {
   if (!p) return new Response('no', { status: 404 });
   const b = JSON.parse(o.body); srv.calls.push(p);
   srv.peak = Math.max(srv.peak, ++srv.now); await new Promise(r => setTimeout(r, LAG)); srv.now--;
+  if (p === '/listing/info/detail_v2') { srv.detail = (srv.detail || 0) + 1; srv.detailPeak = Math.max(srv.detailPeak || 0, srv.detail); await new Promise(r => setTimeout(r, 100)); srv.detail--; }
   if (srv.status !== 200) return new Response('<html>bad</html>', { status: srv.status });
   const ok = data => new Response(JSON.stringify({ status: true, data }));
   if (p === '/search/mapsearchv3/list') return ok({ total: N, houseList: ALL.slice((b.page - 1) * 20, b.page * 20) });
@@ -26,6 +32,7 @@ global.fetch = async (url, o = {}) => {
   if (p === '/listing/preview/many') { assert.ok(b.id_listing.length <= 30); return ok({ houseList: b.id_listing.map(id => ALL[Number(id.slice(1))]) }); }
   if (p === '/listing/info/detail_v2') return ok({ house: ALL[Number(b.id_listing.slice(1))], key_facts_v2: { description1: { value: 'Gas range' } } });
   if (p === '/listing/nearby/rent') return ok({ nearby: [], house: ALL[Number(b.id_listing.slice(1))] });
+  if (p === '/stats/pricegrowth/city') return ok({ report_data: { title: 'Toronto', data: [{ i: 1 }] } });
   if (p === '/stats/rentratio') return ok({ report_data: [{ title: 'Other', data: Array.from({ length: 943 }, (_, i) => ({ i })) }] });
   if (p === '/search/address_v2/suggest') return ok({ community_list: [{ community_name: 'Central City West', municipality_name: 'Kingston', id_community: 9, id_municipality: 8, coordinate: { lat: 44, lon: -76 } }, { community_name: 'Niagara', municipality_name: 'Toronto', id_community: 7, id_municipality: 10343, coordinate: { lat: 43.6, lon: -79.4 } }] });
   if (p === '/stats/trend/summary') return ok({ filter_active: { community_name: 'Niagara' }, current: {} });
@@ -85,11 +92,14 @@ test('tags mark listings without dropping the rest; den and parking are right', 
   assert.equal(r.listings.filter(x => x.tags.includes('gas stove')).length, 2);
   assert.equal(r.listings.find(x => x.id === 'L3').parking, 1);
 });
-test('12 detailed listings at once', async () => {
-  const r = await run('get_listings', { ids: Array.from({ length: 12 }, (_, i) => `L${i}`), detail: true });
-  assert.equal(r.listings.length, 12); assert.equal(r.listings[0].description, 'Gas range');
-  assert.ok(r.ms < 3 * LAG, `${r.ms} ms`);
-  console.log(`# 12 full listings ${r.ms} ms`);
+test('full details go one at a time and never hold up a search', async () => {
+  const slow = tools.get_listings({ ids: Array.from({ length: 12 }, (_, i) => `L${i}`), detail: true });
+  const t = Date.now();
+  await tools.search_listings({ ...Q, limit: 7, sqft_min: 1 });
+  assert.ok(Date.now() - t < 2 * LAG + 200, `search took ${Date.now() - t} ms`);
+  const r = JSON.parse((await slow).content[0].text);
+  assert.equal(r.listings.length, 12); assert.equal(r.listings[0].description, 'Gas range'); assert.equal(srv.detailPeak, 1);
+  assert.equal((await run('get_listings', { ids: ['L1', 'L2'], detail: true })).sent, 0);
 });
 test('listing_trend counts each month, inside the box only', async () => {
   const r = await run('listing_trend', { bounds: B, months: 13 });
@@ -106,6 +116,9 @@ test('King West is in Toronto, for search and for stats', async () => {
 test('comparables fall back to a nearby search', async () => {
   const r = await run('get_comparables', { id: 'L2' });
   assert.ok(r.comparables.length > 0 && r.comparables.every(x => x.id !== 'L2')); assert.match(r.note, /same bedrooms/);
+});
+test('price growth for one city is a single table', async () => {
+  assert.equal((await run('market_stats', { kind: 'price_growth', place: 'Niagara' })).tables[0].rows.length, 1);
 });
 test('big stats tables are trimmed', async () => {
   const r = await run('market_stats', { kind: 'rent_ratio' });

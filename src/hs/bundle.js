@@ -44,7 +44,10 @@ async function refresh() {
   const home = await fetchText(`${defaults.base.replace('/bkv2', '')}/on/`);
   const m = home.match(/src="(\/assets\/index\.[a-z0-9]+\.js)"/);
   if (!m) throw new Error('index bundle not found on homepage');
-  const js = await fetchText(`https://housesigma.com${m[1]}`);
+  let js = await fetchText(`https://housesigma.com${m[1]}`);
+  // The index file can be a small loader that imports the real app: import("./main.<hash>.js").
+  const next = !/HS-Client-Version/.test(js) && js.match(/import\("\.\/([\w.-]+\.js)"\)/);
+  if (next) js = await fetchText(`https://housesigma.com/assets/${next[1]}`);
   const parsed = parseBundle(js);
   if (!parsed.clientVersion || !parsed.apiSalt) throw new Error('bundle parse failed (version/salt)');
   const rec = { ...parsed, bundle_path: m[1], fetched_at: new Date().toISOString() };

@@ -67,7 +67,7 @@ function register(server, province) {
       const base = kind === 'rent_ratio' ? '/stats/rentratio' : '/stats/pricegrowth';
       const ids = await placeIds(api, p.place, province);
       const d = ids.id_municipality ? await api.get(`${base}/city`, { house_type: ht, id_municipality: ids.id_municipality }, STATS_MS) : await api.get(base, { house_type: ht }, STATS_MS);
-      const tables = (d.report_data || []).map(t => ({ title: t.title, public: t.public, rows: t.data }));
+      const tables = [].concat(d.report_data || []).map(t => ({ title: t.title, public: t.public, rows: t.data }));
       const rows = tables.flatMap(t => (Array.isArray(t.rows) ? t.rows.map(r => ({ table: t.title, ...r })) : []));
       const out = { kind, scope: ids.id_municipality ? `communities of ${ids.name || ids.id_municipality}` : 'cities in province', period: d.report_period || null, house_type: d.filter_active?.house_type_name, tables: tables.map(t => (Array.isArray(t.rows) && t.rows.length > top ? { ...t, rows: t.rows.slice(0, top), rows_total: t.rows.length } : t)) };
       return maybeCsv(out, rows, p, 'market_stats', `${kind}-${ids.name || 'province'}`);
@@ -75,7 +75,7 @@ function register(server, province) {
     if (!p.id) throw new Error('demographic needs id (a listing)');
     const pid = parseId(p.id);
     const d = await api.post('/stats/demographic', { id_listing: typeof pid === 'string' ? pid : '' });
-    return { kind, dauid: d.dauid, demographic: d.demographic };
+    return d.demographic ? { kind, dauid: d.dauid, demographic: d.demographic } : { kind, note: 'HouseSigma has no demographic data for this listing.' };
   }));
 
   server.registerTool('listing_trend', {

@@ -115,7 +115,7 @@ function register(server) {
 
   server.registerTool('get_listings', {
     title: 'Get several listings',
-    description: 'Up to 30 listings at once by id or URL: address, price, beds, size, parking, status, days listed. detail:true adds descriptions, price changes and facts (up to 12). Much faster than calling get_listing repeatedly.',
+    description: 'Up to 30 listings at once by id or URL: address, price, beds, size, parking, status, days listed. detail:true adds descriptions, price changes and facts (up to 12; HouseSigma releases about one a second). Shortlist with search_listings and its tags first, then ask for details of the best few.',
     inputSchema: { ids: z.array(z.string()).min(1).max(30).describe('id_listing values or listing URLs that contain id_listing.'), detail: z.boolean().optional().describe('Full details for each, up to 12 listings.'), csv: z.boolean().optional() },
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, async (p) => withApi(async api => {
