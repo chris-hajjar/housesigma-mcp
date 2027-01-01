@@ -7,11 +7,13 @@ const PORT = 20000 + Math.floor(Math.random() * 20000), BASE = `http://localhost
 const DIR = process.env.HS_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hsh-'));
 Object.assign(process.env, { PORT: String(PORT), PUBLIC_URL: BASE, HS_ALLOWED_ACCOUNTS: 'ann@x.ca,bob@x.ca', MCP_BEARER: 'static-token', MCP_BEARER_ACCOUNT: 'bob@x.ca' });
 // Left over from the single-account version: Ann's session and a tracked search.
-fs.writeFileSync(path.join(DIR, 'session.json'), JSON.stringify({ token: 'old', userId: 1, user: { email: 'ann@x.ca' } }));
+fs.writeFileSync(path.join(DIR, 'session.json'), JSON.stringify({ token: 'old-session', userId: 1, user: { email: 'ann@x.ca' } }));
+const sha = x => crypto.createHash('sha256').update(x).digest('hex');
+fs.writeFileSync(path.join(DIR, 'oauth.json'), JSON.stringify({ clients: {}, access: { [sha('old-connection')]: { clientId: 'c', scopes: [], expiresAt: Date.now() / 1000 + 999 } }, refresh: {} }));
 fs.writeFileSync(path.join(DIR, 'searches.json'), JSON.stringify({ condos: { name: 'condos', query: {} } }));
 
 const PEOPLE = { 'ann@x.ca': { id: 1, pass: 'pw-ann' }, 'bob@x.ca': { id: 2, pass: 'pw-bob' }, 'eve@x.ca': { id: 3, pass: 'pw-eve' } };
-const bound = { 'browser-token-bob': 'bob@x.ca' };
+const bound = { 'old-session': 'ann@x.ca', 'browser-token-bob': 'bob@x.ca' };
 const real = global.fetch, log = [];
 let n = 0;
 global.fetch = async (url, o = {}) => {
@@ -58,6 +60,10 @@ let ann, bob;
 test('the sign-in page names the app, escapes it, and says it is independent', async () => {
   const { html } = await begin();
   assert.match(html, /Claude &lt;b&gt;/); assert.match(html, /claude\.ai/); assert.match(html, /not made by HouseSigma/);
+});
+test('a connection from the single-account version keeps working, as its owner', async () => {
+  assert.match(JSON.stringify(await tool('old-connection', 'my_saved', { kind: 'notes' })), /note of ann/);
+  assert.equal((await tool('old-connection', 'track_search', { action: 'list' })).tracked[0].name, 'condos');
 });
 test('two accounts connect and only see their own data', async () => {
   [ann, bob] = [await connect('ann@x.ca', 'pw-ann'), await connect('bob@x.ca', 'pw-bob')];

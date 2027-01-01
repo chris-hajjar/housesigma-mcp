@@ -57,6 +57,20 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
     writeJson(STATE_FILE, state);
   };
 
+  // Upgrade from the single-account version, once: its account becomes the first user, keeps its session and tracked
+  // searches, and the connections it already approved keep working.
+  const ownerId = owner?.token && accountId({ id: owner.userId });
+  if (ownerId && !state.users[ownerId]) {
+    ensureDirs(ownerId);
+    for (const f of ['session.json', 'searches.json', 'snapshots', 'pulls.json']) {
+      const from = path.join(paths.data, f);
+      if (fs.existsSync(from)) fs.cpSync(from, path.join(userDir(ownerId), f), { recursive: true });
+    }
+    for (const r of [...Object.values(state.access), ...Object.values(state.refresh)]) r.uid = r.uid || ownerId;
+    state.users[ownerId] = { email: ownerEmail || '' };
+    save();
+  }
+
   const codes = new Map();    // code -> { clientId, challenge, redirectUri, scopes, resource, exp }
   const pending = new Map();  // request id -> { clientId, params, exp }
   const fails = new Map();    // ip -> { n, until }
@@ -136,16 +150,7 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
     if (!uid) throw new Error('HouseSigma did not say which account this is. Try again.');
     const email = String(chk.user.email || '').toLowerCase();
     if (!mayConnect(email)) throw new Error('This server is limited to invited accounts, and yours is not on the list.');
-    if (!hasSession(uid)) {
-      ensureDirs(uid);
-      // First sign-in by the old single account: bring its tracked searches along.
-      if (owner?.userId && accountId({ id: owner.userId }) === uid) {
-        for (const f of ['searches.json', 'snapshots', 'pulls.json']) {
-          const from = path.join(paths.data, f);
-          if (fs.existsSync(from)) fs.cpSync(from, path.join(userDir(uid), f), { recursive: true });
-        }
-      }
-    }
+    ensureDirs(uid);
     withUser(uid, () => adopt(token, chk, source, ua));
     state.users[uid] = { email }; save();
     pending.delete(id);
