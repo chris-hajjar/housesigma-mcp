@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
 const { defaults, paths } = require('../src/config');
-defaults.minSpacingMs = 0; defaults.spacingMs = [0, 0];
+defaults.spacingMs = 0;
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
 const secs = d => Math.floor(Date.now() / 1000) + d;
@@ -97,7 +97,7 @@ test('healthy path is unchanged', async () => {
 test('a masked listing is flagged, not returned as asterisks', async () => {
   boot('new-secret', 86400);
   const { fetchBasic } = require('../src/tools/util');
-  const r = await fetchBasic({ post: async () => ({ house: { id_listing: 'X', address: '(Address display requires sign-in)', price: '(Sign-in required)' } }) }, 'X');
+  const r = await fetchBasic({ get: async () => ({ house: { id_listing: 'X', address: '(Address display requires sign-in)', price: '(Sign-in required)' } }) }, 'X');
   assert.equal(r.hidden, true);
   assert.equal(r.address, undefined);
 });

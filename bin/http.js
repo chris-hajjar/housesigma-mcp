@@ -19,6 +19,8 @@ const { requireBearerAuth } = require('@modelcontextprotocol/sdk/server/auth/mid
 const { buildServer } = require('../src/server');
 const { createAuth } = require('../src/auth');
 const { withUser } = require('../src/context');
+const { mountFiles } = require('../src/files');
+const { getBundle } = require('../src/hs/bundle');
 const { mountRemoteLogin } = require('../src/hs/remote_login');
 
 const PORT = Number(process.env.PORT || 8787);
@@ -50,6 +52,8 @@ app.post('/login', express.urlencoded({ extended: false, limit: '4kb' }), loginH
 // For Google accounts without a password (see src/hs/remote_login.js).
 mountRemoteLogin(app, { publicUrl: PUBLIC_URL, isPending, finishWithToken });
 
+mountFiles(app, PUBLIC_URL); // CSV downloads
+
 const auth = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl) });
 
 app.all('/mcp', auth, express.json({ limit: '1mb' }), async (req, res) => {
@@ -67,4 +71,5 @@ app.all('/mcp', auth, express.json({ limit: '1mb' }), async (req, res) => {
   }
 });
 
+getBundle().catch(() => {}); // ready before the first request
 app.listen(PORT, () => console.error(`housesigma-mcp listening on ${mcpUrl.href} (port ${PORT})${BEARER ? ' · static bearer enabled' : ''}`));

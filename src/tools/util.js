@@ -1,7 +1,8 @@
 // util.js — shared helpers for tools: result envelopes, auth resolution, row normalizer, csv option.
 // Output rule: short, plain, no empty fields. Rows carry only what a person scanning a list needs.
 'use strict';
-const { post, HsError } = require('../hs/client');
+const { post, cached, HsError } = require('../hs/client');
+const { fileRef } = require('../files');
 const { authProvider, anonymousAuth } = require('../hs/session');
 const { writeCsv } = require('../csv');
 const { uid } = require('../context');
@@ -42,7 +43,8 @@ async function withApi(fn) {
         : { error: 'Not signed in to HouseSigma. Run the login tool first.' });
     }
   }
-  const api = { post: (path, body) => post(path, body, provider), anonymous: provider === anonProvider };
+  const send = (path, body) => post(path, body, provider);
+  const api = { post: send, anonymous: provider === anonProvider, cached, get: (path, body, ttlMs) => cached(path + JSON.stringify(body), ttlMs, () => send(path, body)) };
   try {
     const out = await fn(api);
     if (api.anonymous && out && typeof out === 'object' && !out.content) out.note = (out.note ? out.note + ' ' : '') + 'Not signed in: prices and dates may be hidden.';
@@ -70,10 +72,22 @@ function listingUrl(r) {
   return `https://housesigma.com/bkv2/landing/rootpage/listing?id_listing=${r.id_listing}`;
 }
 
+/** HouseSigma blanks out a listing this account may not see right now (mostly sold and leased ones). */
+const isMasked = h => /sign-?in required|requires sign-?in/i.test(`${h.address} ${h.price}`) || /^\*+$/.test(String(h.ml_num || ''));
+const HIDDEN_NOTE = 'HouseSigma is hiding some details (hidden: true), usually because sold and leased records need a recent sign-in. Reconnecting and signing in again may show them.';
+const hiddenNote = rows => (rows.some(r => r?.hidden) ? HIDDEN_NOTE : undefined);
+
+/** Spots from the count, or from text like "Underground 1 garage" when the count is missing or 0. */
+function parkingOf(p) {
+  if (p == null || typeof p === 'number') return p ?? null;
+  return Math.max(p.total || 0, ...[...String(p.text || '').matchAll(/(\d+)/g)].map(m => Number(m[1]))) || (p.total ?? null);
+}
+
 /** Map-search / nearby / preview row -> short row. */
 function normRow(r) {
   if (!r || !r.id_listing) return r;
   const status = r.list_status?.text || null;
+  if (isMasked(r)) return { id: r.id_listing, status: status || undefined, hidden: true, listed: clean(r.date_start) || undefined, days_on_market: r.list_days ?? undefined, lat: r.map?.lat, lon: r.map?.lon, url: listingUrl(r) };
   const closed = !!r.date_end || /sold|leased|expired|terminated|suspended|de-?listed/i.test(status || '');
   const sold = /sold|leased/i.test(status || '');
   const asking = r.price_int ?? num(clean(r.price));
@@ -90,7 +104,7 @@ function normRow(r) {
     vs_asking_pct: vsAsking,
     beds: r.bedroom_string || (r.bedroom ?? null),
     baths: r.washroom ?? null,
-    parking: r.parking?.total ?? (typeof r.parking === 'number' ? r.parking : null),
+    parking: parkingOf(r.parking),
     sqft: r.house_area?.display_area || r.house_area?.area || null,
     listed: clean(r.date_start) || null,
     days_on_market: r.list_days ?? (closed ? null : r.date_added_days ?? null),
@@ -110,22 +124,18 @@ function normRow(r) {
  * No description, history or estimate. Returns a normRow-shaped row, or { id, hidden: true } if HouseSigma masks it.
  */
 async function fetchBasic(api, id) {
-  const d = await api.post('/listing/nearby/rent', { id_listing: id });
+  const d = await api.get('/listing/nearby/rent', { id_listing: id }, 10 * 60e3);
   const h = d.house;
   if (!h?.id_listing) return { id, error: 'not found' };
-  if (/sign-?in required/i.test(`${h.address} ${h.price}`)) return { id, status: h.list_status?.text, days_on_market: h.list_days, lat: h.map?.lat, lon: h.map?.lon, hidden: true, url: listingUrl(h) };
   const row = normRow(h);
+  if (row.hidden) return row;
   row.listed = row.listed || (h.text?.list_date_short?.match(/\d{4}-\d\d-\d\d/) || [null])[0];
   row.parking_note = h.parking?.text && h.parking.text !== '-' ? h.parking.text : undefined;
   return row;
 }
 
 /** fetchBasic for several ids, one call each. */
-async function fetchBasicMany(api, ids) {
-  const rows = [];
-  for (const id of ids) rows.push(await fetchBasic(api, id));
-  return rows;
-}
+const fetchBasicMany = (api, ids) => Promise.all(ids.map(id => fetchBasic(api, id)));
 
 /** The "+1" (den) part of a beds string like "1+1". */
 const hasDen = row => /\+\s*[1-9]/.test(String(row.beds ?? ''));
@@ -146,7 +156,7 @@ function passesFilters(row, p) {
 function maybeCsv(result, rows, params, tool, slug) {
   if (!params?.csv) return result;
   if (!rows?.length) return { ...result, csv: 'nothing to export' };
-  return { ...result, csv: writeCsv(rows, tool, slug).path };
+  return { ...result, csv: fileRef(writeCsv(rows, tool, slug).path) };
 }
 
-module.exports = { fetchBasic, fetchBasicMany, json, jsonError, withApi, normRow, listingUrl, num, clean, gated, maybeCsv, compact, passesFilters, hasDen };
+module.exports = { isMasked, hiddenNote, HIDDEN_NOTE, parkingOf, fetchBasic, fetchBasicMany, json, jsonError, withApi, normRow, listingUrl, num, clean, gated, maybeCsv, compact, passesFilters, hasDen };

@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('./config');
+const { tidyExports } = require('./files');
 
 function cell(v) {
   if (v === null || v === undefined) return '';
@@ -26,8 +27,9 @@ function slugify(s) {
 
 /** Writes data/exports/<YYYY-MM-DD-HHMM>-<tool>-<slug>.csv and returns { path, rows, columns }. */
 function writeCsv(rows, tool, slug, columns) {
+  tidyExports();
   const d = new Date();
-  const stamp = d.toISOString().slice(0, 16).replace('T', '-').replace(':', '');
+  const stamp = d.toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '');
   const file = path.join(paths.exports, `${stamp}-${slugify(tool)}-${slugify(slug)}.csv`);
   const csv = toCsv(rows, columns);
   fs.writeFileSync(file, csv);

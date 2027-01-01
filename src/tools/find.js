@@ -3,7 +3,7 @@
 const { z } = require('zod');
 const { paths, defaults } = require('../config');
 const { readJson, writeJson } = require('../store');
-const { withApi, normRow, maybeCsv, json, passesFilters, fetchBasicMany } = require('./util');
+const { withApi, normRow, maybeCsv, json, passesFilters, fetchBasicMany, hiddenNote } = require('./util');
 const { isOutage } = require('../hs/client');
 const pull = require('../pull');
 
@@ -60,10 +60,37 @@ async function geocode(query, province) {
 }
 
 const norm = s => String(s || '').toLowerCase().trim();
-const wordsMatch = (name, q) => { const n = norm(name); return norm(q).split(/\s+/).filter(Boolean).every(w => n.includes(w)); };
+const wordsOf = s => norm(s).replace(/&/g, ' and ').split(/[^a-z0-9]+/).filter(Boolean);
+/** Every word of q is a word of name; the last one may be half typed. ("King West" is not "Central City West, Kingston".) */
+const wordsMatch = (name, q) => { const n = wordsOf(name), w = wordsOf(q); return w.every((x, i) => n.includes(x) || (i === w.length - 1 && x.length >= 4 && n.some(y => y.startsWith(x)))); };
+
+// Toronto neighbourhoods people name that HouseSigma doesn't: [names, map box, the HouseSigma community with its stats].
+const C1 = 'Waterfront Communities C1';
+const HOODS = [
+  ['king west|king street west|king st w', [43.6395, -79.4115, 43.6475, -79.3960], 'Niagara'],
+  ['fashion district|garment district', [43.6435, -79.4035, 43.6492, -79.3925], C1],
+  ['entertainment district', [43.6430, -79.3955, 43.6505, -79.3850], C1],
+  ['cityplace|city place', [43.6365, -79.4005, 43.6428, -79.3880], C1],
+  ['liberty village', [43.6355, -79.4265, 43.6425, -79.4110], 'Niagara'],
+  ['queen west|queen street west', [43.6455, -79.4110, 43.6510, -79.3890], C1],
+  ['ossington|ossington strip', [43.6435, -79.4260, 43.6560, -79.4160], 'Trinity-Bellwoods'],
+  ['yonge and eglinton|yonge eglinton|midtown', [43.6990, -79.4080, 43.7140, -79.3880], 'Mount Pleasant West'],
+  ['distillery district|distillery', [43.6485, -79.3650, 43.6525, -79.3560], 'Waterfront Communities C8'],
+  ['leslieville', [43.6590, -79.3460, 43.6700, -79.3220], 'South Riverdale'],
+  ['yorkville', [43.6680, -79.3990, 43.6760, -79.3850], 'Annex'],
+].map(([names, b, stats]) => ({ names: names.split('|'), bounds: { lat1: b[0], lon1: b[1], lat2: b[2], lon2: b[3] }, stats }));
+function hood(query, province) {
+  if (province !== 'ON') return null;
+  const q = wordsOf(query).filter(w => !['toronto', 'on', 'ontario'].includes(w)).join(' ');
+  const h = HOODS.find(x => x.names.includes(q));
+  return h && { kind: 'neighbourhood', name: `${h.names[0].replace(/\b[a-z]/g, c => c.toUpperCase()).replace(' And ', ' and ')}, Toronto`, bounds: h.bounds, lat: (h.bounds.lat1 + h.bounds.lat2) / 2, lon: (h.bounds.lon1 + h.bounds.lon2) / 2, radius_km: 0.7, stats: h.stats };
+}
 
 /** Suggest -> best match (community / city / place / listing, else geocoded) plus HouseSigma's candidates. */
-async function resolvePlace(api, query, province) {
+const resolvePlace = (api, query, province) => api.cached(`place:${province}:${norm(query)}`, 24 * 3600e3, () => lookUpPlace(api, query, province));
+async function lookUpPlace(api, query, province) {
+  const known = hood(query, province);
+  if (known) return { best: known, candidates: [known] };
   const d = await api.post('/search/address_v2/suggest', { province, search_term: query });
   const cands = [];
   for (const c of d.community_list || []) cands.push({ kind: 'community', name: `${c.community_name}, ${c.municipality_name}`, municipality: c.municipality_name, lat: c.coordinate?.lat, lon: c.coordinate?.lon, id_community: c.id_community, id_municipality: c.id_municipality, radius_km: 1.5 });
@@ -180,20 +207,26 @@ function bedroomRange(p) {
   return out;
 }
 
-/** Every listing id in the box (map pins). Stable across calls, unlike paged lists. */
-async function fetchIds(api, body) {
-  const d = await api.post('/search/mapsearchv3/listing', body);
-  return Array.from(new Set([].concat(...(d.list || []).map(c => c.ids || []))));
+/** Map pins: one call for the ids and true count of everything that matches. */
+async function fetchPins(api, body, bounds) {
+  const d = await api.post('/search/mapsearchv3/listing', { ...body, zoom: 18 });
+  // The map answers for a slightly larger box than asked: keep what is inside.
+  const e = 0.0002, inside = l => !l || !bounds || (l.lat >= bounds.lat1 - e && l.lat <= bounds.lat2 + e && l.lon >= bounds.lon1 - e && l.lon <= bounds.lon2 + e);
+  const pins = (d.list || []).filter(c => inside(c.location));
+  return {
+    ids: [...new Set(pins.flatMap(c => c.ids || []))],
+    count: pins.reduce((a, c) => a + (c.count || 0), 0),
+    complete: pins.every(c => (c.ids || []).length >= (c.count || 0)),
+  };
 }
+const fetchIds = async (api, body, bounds) => (await fetchPins(api, body, bounds)).ids;
 
-/** Short rows for a set of ids, 30 per call. */
+/** Short rows for a set of ids, 30 per call, side by side. */
 async function fetchRowsByIds(api, ids) {
-  const rows = [];
-  for (let i = 0; i < ids.length; i += PREVIEW_BATCH) {
-    const d = await api.post('/listing/preview/many', { id_listing: ids.slice(i, i + PREVIEW_BATCH) });
-    rows.push(...(d.houseList || []).map(normRow));
-  }
-  return rows;
+  const batches = [];
+  for (let i = 0; i < ids.length; i += PREVIEW_BATCH) batches.push(ids.slice(i, i + PREVIEW_BATCH));
+  const got = await Promise.all(batches.map(b => api.post('/listing/preview/many', { id_listing: b })));
+  return got.flatMap(d => (d.houseList || []).map(normRow));
 }
 
 const sqftMid = r => { const m = String(r.sqft || '').match(/(\d+)\s*-\s*(\d+)/); return m ? (Number(m[1]) + Number(m[2])) / 2 : parseInt(r.sqft) || null; };
@@ -209,42 +242,74 @@ const SORTS = {
   biggest_discount: (a, b) => (a.vs_asking_pct ?? 9e9) - (b.vs_asking_pct ?? 9e9),
 };
 
-/** Paged search. Returns { rows, total, bounds, resolved, mode, note? }. */
+const EXACT_MAX = 420; // up to this many matches we can fetch all of them in one burst
+
+/** One search, remembered for a few minutes. Returns { rows, total, bounds, resolved, mode, note? }. */
 async function runSearch(api, p, province) {
+  const { csv, fresh, tags, ...q } = p;
+  const key = 'search:' + JSON.stringify(Object.entries(q).sort());
+  const r = await api.cached(fresh ? `${key}:${Date.now()}` : key, defaults.searchCacheMs, () => search(api, q, province));
+  return { ...r, rows: r.rows.slice() };
+}
+
+async function search(api, p, province) {
   const mode = p.mode || 'rent';
-  const { bounds, resolved, listing } = await resolveBounds(api, p, province);
+  const [{ bounds, resolved, listing }, vocab] = await Promise.all([resolveBounds(api, p, province), filtersVocab(api).catch(() => null)]);
   if (listing) return { rows: await fetchRowsByIds(api, [listing]), total: 1, bounds: null, resolved, mode };
   if (mode === 'precon') return precon(api, bounds, p, resolved);
-  const vocab = await filtersVocab(api).catch(() => null);
   const body = buildBody(p, bounds, vocab);
-  const limit = p.limit || 50;
-  let note;
-  let rows = [], total = 0;
-  for (let pg = p.page || 1, pages = 0; rows.length < limit && pages < 50; pg++, pages++) {
-    let d;
-    try { d = await api.post('/search/mapsearchv3/list', { ...body, page: pg }); }
-    catch (e) {
-      if (!isOutage(e) || rows.length) throw e;
-      ({ rows, total, note } = await basicSearch(api, p, body, limit));
-      break;
+  const limit = p.limit || 50, page = p.page || 1, sort = p.sort || 'newest';
+  const done = (rows, total, note) => ({ rows, total, bounds, resolved, mode, note });
+  const fits = rows => { const seen = new Set(); return rows.filter(r => r.id && !seen.has(r.id) && seen.add(r.id) && (r.hidden ? !p.den || p.den === 'any' : passesFilters(r, p))); };
+  try {
+    // The newest few: HouseSigma's own list is already in that order.
+    if (sort === 'newest' && limit <= 60 && (!p.den || p.den === 'any')) {
+      const pages = Array.from({ length: Math.ceil(limit / 20) }, (_, i) => page + i);
+      const got = await Promise.all(pages.map(pg => api.post('/search/mapsearchv3/list', { ...body, page: pg })));
+      const rows = fits(got.flatMap(d => (d.houseList || []).map(normRow))).sort(SORTS.newest);
+      return done(rows.slice(0, limit), got[0].total ?? rows.length);
     }
-    const list = d.houseList || [];
-    total = d.total ?? total;
-    rows.push(...list.map(normRow).filter(r => !p.den || p.den === 'any' || passesFilters(r, { den: p.den })));
-    if (!list.length || pg * 20 >= total) break;
+    // Anything else needs every match first: a sort over one page would be wrong, and paging drops some.
+    const pins = await fetchPins(api, body, bounds);
+    if (pins.complete && pins.ids.length <= EXACT_MAX) {
+      const rows = fits(await fetchRowsByIds(api, pins.ids)).sort(SORTS[sort]);
+      const from = (page - 1) * 20;
+      return done(rows.slice(from, from + limit), rows.length);
+    }
+    const first = await api.post('/search/mapsearchv3/list', { ...body, page });
+    const total = first.total ?? 0;
+    const more = Math.min(50, Math.ceil(Math.min(limit, total) / 20)) - 1;
+    const rest = await Promise.all(Array.from({ length: Math.max(0, more) }, (_, i) => api.post('/search/mapsearchv3/list', { ...body, page: page + 1 + i })));
+    const rows = fits([first, ...rest].flatMap(d => (d.houseList || []).map(normRow))).sort(SORTS[sort]);
+    return done(rows.slice(0, limit), total, sort === 'newest' ? undefined : `Too many matches to sort exactly: this is the best of the ${rows.length} newest. Narrow the search for an exact order.`);
+  } catch (e) {
+    if (!isOutage(e)) throw e;
+    const b = await basicSearch(api, p, body, limit, bounds);
+    return done(b.rows, b.total, b.note);
   }
-  const seen = new Set();
-  rows = rows.filter(r => !r.id || (!seen.has(r.id) && seen.add(r.id))).slice(0, limit);
+}
+
+/** Which of these listings mention each phrase in their description: { id: ['gas stove', ...] }. One call per phrase. */
+async function tagListings(api, p, province, phrases) {
+  const [{ bounds }, vocab] = await Promise.all([resolveBounds(api, p, province), filtersVocab(api).catch(() => null)]);
+  const out = {};
+  await Promise.all(phrases.map(async w => { for (const id of await fetchIds(api, buildBody({ ...p, keywords: w }, bounds, vocab), bounds)) (out[id] ??= []).push(w); }));
+  return out;
+}
+
+/** Complete, stable result set for a box (pins + previews), filtered client-side. Used by whats_new. Never partial: it throws. */
+async function runSearchStable(api, p, province) {
+  const { bounds, resolved } = await resolveBounds(api, p, province);
+  const vocab = await filtersVocab(api).catch(() => null);
+  const ids = await fetchIds(api, buildBody(p, bounds, vocab), bounds);
+  const rows = (await fetchRowsByIds(api, ids)).filter(r => r.hidden || passesFilters(r, p));
   rows.sort(SORTS[p.sort || 'newest']);
-  return { rows, total, bounds, resolved, mode, note };
+  return { rows, total: rows.length, bounds, resolved, mode: p.mode || 'rent' };
 }
 
 /** search_listings while the paged list is down: ids from the map pins, then one basic lookup each. */
-async function basicSearch(api, p, body, limit) {
-  const d = await api.post('/search/mapsearchv3/listing', { ...body, zoom: 18 });
-  const pins = d.list || [];
-  const ids = Array.from(new Set([].concat(...pins.map(c => c.ids || []))));
-  const total = pins.reduce((a, c) => a + (c.count || 0), 0);
+async function basicSearch(api, p, body, limit, bounds) {
+  const { ids, count: total } = await fetchPins(api, body, bounds);
   const start = ((p.page || 1) - 1) * 20;
   const take = ids.slice(start, start + Math.min(limit, BASIC_MAX));
   const found = await fetchBasicMany(api, take);
@@ -282,7 +347,7 @@ function describeArea(r, p) {
   if (p.bounds) return 'custom map box';
   if (!res) return null;
   if (res.kind === 'polygon') return `watched area ${res.name || res.id}`;
-  if (res.kind === 'listing') return res.name;
+  if (res.kind === 'listing' || res.kind === 'neighbourhood') return res.name;
   if (res.kind === 'geocoded') return `${String(res.name).split(',').slice(0, 2).join(',')} (map box ~${(res.radius_km || 1.5).toFixed(1)} km)`;
   if (res.kind === 'address') return `${res.name} (that address, ~${Math.round((p.radius_km || res.radius_km) * 1000)} m around it)`;
   return `${res.name} (${res.kind}, map box ~${(p.radius_km || res.radius_km || 1.5).toFixed(1)} km${res.kind === 'city' && !p.radius_km ? ', whole city' : ''})`;
@@ -298,7 +363,7 @@ const searchInput = {
   price_min: z.number().optional(), price_max: z.number().optional(),
   beds_min: z.number().int().min(0).max(5).optional().describe('Minimum bedrooms, not counting a den. 0 = studio, 5 = 5+.'),
   beds_max: z.number().int().min(0).max(5).optional().describe('Maximum bedrooms. Set equal to beds_min for an exact count.'),
-  den: z.enum(['yes', 'no', 'any']).optional().describe('The "+1" in 1+1. yes = must have a den, no = must not. HouseSigma has no den filter, so this is applied to the results; matches shows the count before it.'),
+  den: z.enum(['yes', 'no', 'any']).optional().describe('The "+1" in 1+1. yes = must have a den, no = must not. HouseSigma has no den filter, so this is applied to the results.'),
   baths_min: z.number().int().min(0).max(5).optional().describe('Minimum bathrooms (1 = 1+).'),
   parking_min: z.number().int().min(0).max(5).optional(),
   sqft_min: z.number().optional(), sqft_max: z.number().optional(),
@@ -312,6 +377,8 @@ const searchInput = {
   limit: z.number().int().min(1).max(1000).optional().describe('How many to return in the reply. Default 50, max 1000 (HouseSigma pages 20 at a time, ~0.6 s each).'),
   all: z.boolean().optional().describe('Pull EVERYTHING in the area to a CSV in the background, no limit (HouseSigma caps each map box at 4,000 rows, so the area is tiled). Returns a pull id; check progress with the pulls tool.'),
   page: z.number().int().min(1).optional().describe('Start page (20 per page). Default 1.'),
+  tags: z.array(z.string().min(2)).max(6).optional().describe('Phrases to look for in the descriptions, e.g. ["gas stove","terrace"]. Each listing gets the ones it mentions. Unlike keywords, this does not filter.'),
+  fresh: z.boolean().optional().describe('Skip the 5-minute memory of identical searches.'),
   csv: z.boolean().optional().describe('Also write the results to a CSV file.'),
 };
 
@@ -343,9 +410,9 @@ function register(server, province) {
       const mins = j.expected_rows ? Math.max(1, Math.ceil(j.expected_rows / 30 * 0.7 / 60)) : null;
       return { pull: j.id, area, mode: j.mode, expected_rows: j.expected_rows, estimated_minutes: mins, csv: j.csv, note: 'Running in the background; the CSV grows as it goes. Ask for pull status to check. Large pulls are heavy on your account, keep them occasional.' };
     }
-    const r = await runSearch(api, p, province);
-    const out = { mode: r.mode, area: describeArea(r, p), matches: r.total >= pull.CAP ? `${r.total}+ (HouseSigma shows at most 4,000 per box; use all:true for everything)` : r.total, showing: r.rows.length, listings: r.rows, note: r.note };
-    if (p.den && p.den !== 'any') out.matches = `${out.matches} before the den filter`;
+    const [r, tags] = await Promise.all([runSearch(api, p, province), p.tags?.length && p.mode !== 'precon' ? tagListings(api, p, province, p.tags) : null]);
+    if (tags) r.rows = r.rows.map(x => ({ ...x, tags: tags[x.id] || [] }));
+    const out = { mode: r.mode, area: describeArea(r, p), matches: r.total >= pull.CAP ? `${r.total}+ (HouseSigma shows at most 4,000 per box; use all:true for everything)` : r.total, showing: r.rows.length, listings: r.rows, note: [r.note, hiddenNote(r.rows)].filter(Boolean).join(' ') || undefined };
     return maybeCsv(out, r.rows, p, 'search_listings', p.where || (p.polygon_id ? `polygon-${p.polygon_id}` : 'bounds'));
   }));
 
@@ -367,16 +434,20 @@ function register(server, province) {
     inputSchema: { search: z.string().optional().describe('Filter by word.'), precon: z.boolean().optional().describe('Pre-construction filters instead.') },
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, async ({ search, precon: pc }) => withApi(async api => {
-    const v = pc ? await api.post('/search/preconmap/filter', {}) : await filtersVocab(api);
+    const v = pc ? await api.get('/search/preconmap/filter', {}, 24 * 3600e3) : await filtersVocab(api);
     const out = {};
     for (const [k, val] of Object.entries(v)) {
       if (['message', 'meta', 'filter_tip', 'default_filter'].includes(k) || !val) continue;
       if (search && !JSON.stringify(val).toLowerCase().includes(search.toLowerCase())) continue;
       out[k.replace(/_filter(_all)?$/, '')] = val;
     }
+    if (out.days) { // five near-identical lists of 30: say it once
+      const ids = (out.days.sold || []).map(x => x.id), years = ids.filter(x => /^Y/.test(x)).map(x => x.slice(1)).sort();
+      out.days = { period: [...ids.filter(x => typeof x === 'number').map(n => `${n}d`), `${years[0]} to ${years.at(-1)}`], note: 'sold, leased and delisted also take any number of days, e.g. "45d".' };
+    }
     if (!pc) out.modes = Object.keys(MODES).concat('precon');
     return out;
   }));
 }
 
-module.exports = { register, runSearch, runSearchStable, resolvePlace, resolveBounds, buildBody, fetchIds, fetchRowsByIds, filtersVocab, describeArea };
+module.exports = { fetchPins, searchInput, hood, register, runSearch, runSearchStable, resolvePlace, resolveBounds, buildBody, fetchIds, fetchRowsByIds, filtersVocab, describeArea };

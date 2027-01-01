@@ -1,6 +1,6 @@
 // client.js — the one door to housesigma.com/bkv2/api. post(path, body, auth) merges {lang, province}, signs,
-// encrypts, sends with the browser-shaped headers, decrypts, checks the envelope. One request in flight,
-// min spacing between requests, one retry on a stale secret (940) after refreshing it.
+// encrypts, sends with the browser-shaped headers, decrypts, checks the envelope. Paced per account,
+// one retry on a stale secret (940) after refreshing it.
 'use strict';
 const { defaults } = require('../config');
 const { getBundle } = require('./bundle');
@@ -12,43 +12,58 @@ class HsError extends Error {
   constructor(message, { code, path, data } = {}) { super(message); this.code = code; this.path = path; this.data = data; }
 }
 
-// Guard rails so heavy use stays human-paced and stops at the first sign of pushback:
-//   random gaps, periodic rests, a daily request cap, and a breaker that trips on 403/429/captcha/5xx and
-//   stays tripped (data/guard.json) until cleared by hand.
+// Guard rails: pacing and a daily cap per account, and a pause for everyone when HouseSigma pushes back
+// (403, 429 or a captcha page). The pause ends by itself: 30 minutes, doubling up to a day if it happens again.
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('../config');
 const { uid, perUser } = require('../context');
 const GUARD = path.join(paths.data, 'guard.json');
-const rand = ([a, b]) => a + Math.random() * (b - a);
-const today = () => new Date().toLocaleDateString('en-CA');
-function readGuard() { try { return JSON.parse(fs.readFileSync(GUARD, 'utf8')); } catch { return {}; } }
-function writeGuard(g) { try { fs.writeFileSync(GUARD, JSON.stringify(g, null, 2)); } catch {} }
-function trip(reason) { const g = readGuard(); g.tripped = { at: new Date().toISOString(), reason }; writeGuard(g); }
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toronto' });
+const guard = (() => { try { return JSON.parse(fs.readFileSync(GUARD, 'utf8')); } catch { return {}; } })();
+if (guard.tripped && !guard.pausedUntil) delete guard.tripped; // old format: stayed shut until deleted by hand
+let guardTimer = null;
+function saveGuard() {
+  if (guardTimer) return;
+  guardTimer = setTimeout(() => { guardTimer = null; fs.writeFile(GUARD, JSON.stringify(guard, null, 2), () => {}); }, 1000);
+  guardTimer.unref();
+}
+function trip(reason) {
+  const again = guard.pausedUntil && Date.now() - guard.pausedUntil < 24 * 3600e3;
+  guard.pauseMin = again ? Math.min(1440, (guard.pauseMin || 30) * 2) : 30;
+  guard.pausedUntil = Date.now() + guard.pauseMin * 60e3;
+  guard.tripped = reason;
+  saveGuard();
+}
 function checkGuard() {
-  const g = readGuard();
-  if (g.tripped) throw new HsError(`Paused: HouseSigma pushed back (${g.tripped.reason}, ${g.tripped.at}). Wait a day, then delete data/guard.json to resume.`, { code: CODES.HTTP_ERROR });
+  if (guard.pausedUntil > Date.now()) throw new HsError(`HouseSigma asked us to slow down (${guard.tripped}). Trying again in ${Math.ceil((guard.pausedUntil - Date.now()) / 60e3)} minutes.`, { code: CODES.HTTP_ERROR });
   const cap = Number(process.env.HS_DAILY_CAP) || defaults.dailyCap;
   const who = uid() || 'local';
-  if (g.day !== today() || !g.counts) { g.day = today(); g.counts = {}; }
-  if ((g.counts[who] || 0) >= cap) throw new HsError(`Daily limit of ${cap} HouseSigma requests reached. It resets tomorrow.`, { code: CODES.HTTP_ERROR });
-  g.counts[who] = (g.counts[who] || 0) + 1; writeGuard(g);
+  if (guard.day !== today() || !guard.counts) { guard.day = today(); guard.counts = {}; }
+  if ((guard.counts[who] || 0) >= cap) throw new HsError(`Daily limit of ${cap} HouseSigma requests reached. It resets tomorrow.`, { code: CODES.HTTP_ERROR });
+  guard.counts[who] = (guard.counts[who] || 0) + 1;
+  saveGuard();
 }
 
-// Pacing is per account, so one person's long pull doesn't hold up everyone else.
-const pace = perUser(() => ({ chain: Promise.resolve(), lastAt: 0, sinceBreak: 0, nextBreak: rand(defaults.breakEvery), renewedAt: 0 }));
-function serialize(fn) {
+const pace = perUser(() => ({ queue: [], active: 0, tokens: defaults.burst, at: Date.now(), timer: null, renewing: null, renewedAt: 0 }));
+/** Run fn when this account has room: at most `parallel` at once, `burst` in a row, then one per spacingMs. */
+function schedule(fn) {
   const q = pace();
-  const run = q.chain.then(async () => {
-    checkGuard();
-    if (++q.sinceBreak >= q.nextBreak) { q.sinceBreak = 0; q.nextBreak = rand(defaults.breakEvery); await new Promise(r => setTimeout(r, rand(defaults.breakMs))); }
-    const gap = Math.max(defaults.minSpacingMs, rand(defaults.spacingMs));
-    const wait = gap - (Date.now() - q.lastAt);
-    if (wait > 0) await new Promise(r => setTimeout(r, wait));
-    try { return await fn(); } finally { q.lastAt = Date.now(); }
-  });
-  q.chain = run.catch(() => {});
-  return run;
+  return new Promise((resolve, reject) => { q.queue.push({ fn, resolve, reject }); pump(q); });
+}
+function pump(q) {
+  while (q.queue.length && q.active < defaults.parallel) {
+    const now = Date.now();
+    q.tokens = defaults.spacingMs ? Math.min(defaults.burst, q.tokens + (now - q.at) / defaults.spacingMs) : defaults.burst;
+    q.at = now;
+    if (q.tokens < 1) {
+      q.timer ??= setTimeout(() => { q.timer = null; pump(q); }, Math.ceil((1 - q.tokens) * defaults.spacingMs) + 1);
+      return;
+    }
+    q.tokens -= 1; q.active += 1;
+    const { fn, resolve, reject } = q.queue.shift();
+    Promise.resolve().then(() => { checkGuard(); return fn(); }).then(resolve, reject).finally(() => { q.active -= 1; pump(q); });
+  }
 }
 
 function headers(auth, bundle, extra = {}) {
@@ -97,13 +112,14 @@ async function rawPost(path, body = {}, auth = null) {
     signal: AbortSignal.timeout(defaults.timeoutMs),
   });
   const text = await res.text();
-  if (res.status === 403 || res.status === 429 || res.status >= 500 || /captcha|cf-chl|access denied|too many requests/i.test(text.slice(0, 2000))) {
-    trip(`HTTP ${res.status} on ${path}`);
-    throw new HsError(`HouseSigma refused the request (HTTP ${res.status}). Paused all requests; see data/guard.json.`, { code: CODES.HTTP_ERROR, path });
+  let env = null;
+  try { env = JSON.parse(text); } catch { /* an HTML page */ }
+  if (res.status === 403 || res.status === 429 || (!env && /captcha|cf-chl|access denied|too many requests/i.test(text.slice(0, 2000)))) {
+    trip(`HTTP ${res.status}`);
+    throw new HsError(`HouseSigma refused the request (HTTP ${res.status}). Pausing for ${guard.pauseMin} minutes.`, { code: CODES.HTTP_ERROR, path });
   }
-  let env;
-  try { env = JSON.parse(text); }
-  catch { throw new HsError(`HTTP ${res.status} non-JSON from ${path}: ${text.slice(0, 200)}`, { code: CODES.HTTP_ERROR, path }); }
+  if (res.status >= 500) throw new HsError(`Server error, please try again (HTTP ${res.status}, ${path})`, { code: CODES.SERVER_ERROR, path });
+  if (!env) throw new HsError(`HTTP ${res.status} non-JSON from ${path}: ${text.slice(0, 200)}`, { code: CODES.HTTP_ERROR, path });
   if (crypt && env.status && typeof env.data === 'string') {
     env.data = decryptData(env.data, crypt.key, crypt.counter);
   }
@@ -118,27 +134,36 @@ async function usesEncryption(path, auth) {
   return auth?.secret?.is_encrypted === 1 && (await getBundle()).encryptPaths.includes(path);
 }
 
+/** Renew key and app version once for everyone waiting on it. False when it was just tried and did not help. */
+async function renew(authProvider, sentAt, force) {
+  const q = pace();
+  if (!q.renewing) {
+    if (q.renewedAt > sentAt) return true; // renewed while this request was out
+    if (!force && Date.now() - q.renewedAt < RENEW_COOLDOWN_MS) return false;
+    q.renewedAt = Date.now();
+    q.renewing = Promise.all([force ? null : getBundle({ force: true }), authProvider.refreshSecret()]).finally(() => { q.renewing = null; });
+  }
+  await q.renewing;
+  return true;
+}
+
 /**
  * post() with envelope checking. Throws HsError with the server's own error.message and code.
  * `authProvider` = { get(): auth, refreshSecret(): Promise<auth>, invalidate(): void }
  */
-async function post(path, body, authProvider, { retry = true } = {}) {
-  return serialize(async () => {
+function post(path, body, authProvider, { retry = true } = {}) {
+  return schedule(async () => {
     const auth = authProvider ? await authProvider.get() : null;
+    const sentAt = Date.now();
     let env = await rawPost(path, body, auth);
     if (!env.status) {
       const code = env.error?.code;
-      if (code === CODES.SECRET_KEY_INVALID && retry && authProvider?.refreshSecret) {
-        await authProvider.refreshSecret();
-        env = await rawPost(path, body, await authProvider.get());
-      } else if (retry && authProvider?.refreshSecret && isServerError(env) && Date.now() - pace().renewedAt > RENEW_COOLDOWN_MS && await usesEncryption(path, auth)) {
-        pace().renewedAt = Date.now();
-        await getBundle({ force: true });
-        await authProvider.refreshSecret();
-        env = await rawPost(path, body, await authProvider.get());
+      const badKey = code === CODES.SECRET_KEY_INVALID;
+      if (retry && authProvider?.refreshSecret && (badKey || (isServerError(env) && await usesEncryption(path, auth)))) {
+        if (await renew(authProvider, sentAt, badKey)) env = await rawPost(path, body, await authProvider.get());
       } else if ([CODES.ACCESS_TOKEN_INVALID, CODES.LOGIN_REQUIRED, CODES.AUTH_TOKEN_INVALID].includes(code)) {
         authProvider?.invalidate?.();
-        throw new HsError(`${env.error?.message || 'session invalid'} (code ${code}). Run the login tool.`, { code, path, data: env.data });
+        throw new HsError(uid() ? 'Your HouseSigma sign-in has ended. Reconnect the HouseSigma connector to sign in again.' : `${env.error?.message || 'session invalid'} (code ${code}). Run the login tool.`, { code, path, data: env.data });
       }
     }
     if (!env.status) {
@@ -148,7 +173,20 @@ async function post(path, body, authProvider, { retry = true } = {}) {
   });
 }
 
+// Answers kept in memory per account. The same question asked twice at once is sent once.
+const memo = perUser(() => new Map());
+const MEMO_MAX = 300;
+function cached(key, ttlMs, load) {
+  const m = memo(), hit = m.get(key);
+  if (hit && hit.until > Date.now()) { m.delete(key); m.set(key, hit); return hit.value; }
+  const value = Promise.resolve().then(load);
+  m.set(key, { value, until: Date.now() + ttlMs });
+  value.catch(() => { if (m.get(key)?.value === value) m.delete(key); });
+  if (m.size > MEMO_MAX) m.delete(m.keys().next().value);
+  return value;
+}
+
 /** True when HouseSigma itself failed the call (as opposed to sign-in, guard or bad input): a fallback is worth trying. */
 const isOutage = e => e instanceof HsError && /server error/i.test(e.message);
 
-module.exports = { post, rawPost, HsError, CODES, isOutage };
+module.exports = { cached, post, rawPost, HsError, CODES, isOutage };

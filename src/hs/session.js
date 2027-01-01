@@ -123,6 +123,11 @@ async function browserLogin() {
  * interactive defaults to FALSE: only the login tool passes interactive:true, so no other tool can ever open a browser.
  */
 async function getSession(opts = {}) {
+  if (opts.force || opts.access_token || opts.interactive) return loadSession(opts);
+  const c = cur();
+  return c.mem || (c.loading ??= loadSession(opts).finally(() => { c.loading = null; }));
+}
+async function loadSession(opts) {
   if (cur().mem && !opts.force && !opts.access_token) return cur().mem;
 
   if (opts.access_token) {
@@ -142,6 +147,8 @@ async function getSession(opts = {}) {
 
   const cached = opts.force ? null : load();
   if (cached?.ua && !uid()) setUserAgent(cached.ua); // the identity saved with the session wins over HS_USER_AGENT
+  // A saved session with a live key needs no check: a dead one shows on the first real request.
+  if (cached?.token && cached.user && cached.userId && cached.secret && !secretExpired(cached)) { cur().mem = cached; return cached; }
   if (cached?.token) {
     const chk = await check(cached.token, cached.ua);
     if (chk.valid && chk.bound) { cur().mem = { ...toSession(cached.token, chk, 'cached', cached.ua), saved_at: cached.saved_at }; save(cur().mem); return cur().mem; }
@@ -159,7 +166,11 @@ const SECRET_MARGIN_MS = 5 * 60 * 1000, SECRET_RETRY_MS = 10 * 60 * 1000;
 const secretExpired = s => Number(s.secret?.expired_at) > 0 && s.secret.expired_at * 1000 - Date.now() < SECRET_MARGIN_MS;
 
 /** Get a new encryption secret for the current token. /refresh first; /check also returns the current one. */
-async function renewSecret(s) {
+function renewSecret(s) {
+  const c = cur();
+  return (c.renewing ??= doRenew(s).finally(() => { c.renewing = null; }));
+}
+async function doRenew(s) {
   cur().triedAt = Date.now();
   const env = await rawPost('/init/accesstoken/refresh', {}, { token: s.token, userId: s.userId, ua: s.ua });
   const secret = (env.status && env.data?.secret) || (await check(s.token, s.ua)).secret;
@@ -171,7 +182,7 @@ const authProvider = {
   async get() {
     const s = cur().mem || await getSession();
     // The secret expires while a hosted server keeps running; renew it before it is used.
-    if (secretExpired(s) && Date.now() - cur().triedAt > SECRET_RETRY_MS) {
+    if (secretExpired(s) && (cur().renewing || Date.now() - cur().triedAt > SECRET_RETRY_MS)) {
       await renewSecret(s).catch(e => console.error(`⚠ secret renewal failed (${e.message})`));
     }
     return { token: s.token, userId: s.userId, secret: s.secret, province: s.province, ua: s.ua };

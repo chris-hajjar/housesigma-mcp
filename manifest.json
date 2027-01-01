@@ -26,6 +26,7 @@
     { "name": "search_listings", "description": "Map search: rent / sale / sold / leased / delisted / precon with every app filter. csv:true exports." },
     { "name": "lookup_filters", "description": "Filter vocabulary: house types, statuses, days buckets." },
     { "name": "get_listing", "description": "Listing detail: facts, full listing history, estimate, rooms, schools, stats." },
+    { "name": "listing_trend", "description": "Leased or sold per month for any search filters." },
     { "name": "get_listings", "description": "Short rows for up to 30 listings at once by id or URL." },
     { "name": "get_photos", "description": "Photo URLs for a listing, optional download." },
     { "name": "get_comparables", "description": "Nearby rented / for-sale / sold comparables with chart." },

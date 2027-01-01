@@ -31,7 +31,7 @@ global.fetch = async (url, o = {}) => {
   return ok({});
 };
 const { defaults } = require('../src/config');
-defaults.minSpacingMs = 0; defaults.spacingMs = [0, 0];
+defaults.spacingMs = 0;
 require('../bin/http.js');
 
 const form = o => ({ method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o) });

@@ -14,6 +14,7 @@ const path = require('path');
 const { paths } = require('./config');
 const { uid } = require('./context');
 const { toCsv } = require('./csv');
+const { fileRef } = require('./files');
 const { normRow, passesFilters } = require('./tools/util');
 const { readJson, writeJson } = require('./store');
 
@@ -38,7 +39,7 @@ function summary(j) {
     tiles_done: j.tilesDone, tiles_pending: j.tiles.length, dense_buildings: j.dense, requests: j.requests,
     started: j.started, finished: j.finished || undefined, elapsed_s: Math.round(elapsed),
     eta_s: j.status === 'running' ? Math.round(remainingRows / PREVIEW * (j.avgMs || 600) / 1000 + j.tiles.length * (j.avgMs || 600) / 1000) : undefined,
-    csv: j.csv, error: j.error || undefined,
+    csv: fileRef(j.csv), error: j.error || undefined,
   };
 }
 
@@ -89,15 +90,18 @@ async function denseIds(job, api, buildBody, filters, loc, count) {
 }
 
 async function writeRows(job, api, ids) {
-  for (let i = 0; i < ids.length && job.status === 'running'; i += PREVIEW) {
+  const batches = [];
+  for (let i = 0; i < ids.length; i += PREVIEW) batches.push(i);
+  await Promise.all(batches.map(async i => {
+    if (job.status !== 'running') return;
     const d = await timed(job, () => api.post('/listing/preview/many', { id_listing: ids.slice(i, i + PREVIEW) }));
     const rows = (d.houseList || []).map(normRow).filter(r => passesFilters(r, job.query));
-    if (!rows.length) continue;
+    if (!rows.length) return;
     const csv = toCsv(rows, job.columns);
     fs.appendFileSync(job.csv, job.rows === 0 ? csv : csv.split('\n').slice(1).join('\n') + '\n');
     job.rows += rows.length;
     for (const r of rows) job.written.add(r.id);
-  }
+  }));
 }
 
 async function run(job, api, buildBody, filters) {

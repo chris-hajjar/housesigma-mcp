@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node bin/http.js",
     "stdio": "node bin/stdio.js",
-    "test": "node --test --test-force-exit test/offline.js test/hosted.js",
+    "test": "node --test --test-force-exit test/offline.js test/hosted.js test/tools.js",
     "test:live": "node test/live.js",
     "pack": "npx --yes @anthropic-ai/mcpb@latest pack"
   },

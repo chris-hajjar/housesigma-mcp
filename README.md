@@ -58,6 +58,7 @@ lasts 7 days and is refreshed automatically. If Google refuses the automated win
 | `get_photos` | read | Photo URLs; `download:true` saves to `data/photos/<id>/`. |
 | `get_comparables` | read | Nearby rent / sale / sold with chart. |
 | `market_stats` | read | trend (summary + monthly chart), rent_ratio, price_growth, demographic. |
+| `listing_trend` | read | Leased / sold / delisted per month for any search filters, with year-over-year and busiest / slowest month. |
 | `my_saved` | read | Watchlists, watched, polygons, saved filters, recent, notes. |
 | `update_watchlist` | write (own account) | watch / unwatch / add_to_list / remove_from_list / note. |
 | `track_search` | local | save / list / delete named searches. |

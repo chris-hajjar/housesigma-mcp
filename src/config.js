@@ -57,14 +57,15 @@ const defaults = {
   ],
   userAgent:
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-  minSpacingMs: 400,          // floor; actual gap is random between spacingMs[0] and spacingMs[1]
-  spacingMs: [700, 1600],
-  breakEvery: [120, 240],     // after this many requests, rest for breakMs
-  breakMs: [20000, 60000],
+  // Pacing per account: a short burst goes straight out, a few at a time, like a page load on the site.
+  // Past the burst (long pulls) it settles to about one request per spacingMs.
+  burst: 14,
+  parallel: 6,
+  spacingMs: 1100,
   dailyCap: 3000,             // requests per local day; raise with HS_DAILY_CAP
   timeoutMs: 15000,
-  listingCacheMs: 24 * 60 * 60 * 1000,
-  searchCacheMs: 10 * 60 * 1000,
+  listingCacheMs: 60 * 60 * 1000,
+  searchCacheMs: 5 * 60 * 1000,
   bundleCacheMs: 24 * 60 * 60 * 1000,
   loginTimeoutMs: 5 * 60 * 1000,
 };

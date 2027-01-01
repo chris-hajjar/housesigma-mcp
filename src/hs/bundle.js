@@ -10,7 +10,7 @@ const STALE_RETRY_MS = 10 * 60 * 1000; // after a failed refresh, try again this
 function loadCache() {
   try {
     const j = JSON.parse(fs.readFileSync(paths.bundle, 'utf8'));
-    if (j && j.fetched_at && Date.now() - Date.parse(j.fetched_at) < defaults.bundleCacheMs) return j;
+    if (j?.clientVersion && j.apiSalt) return j;
   } catch { /* none */ }
   return null;
 }
@@ -56,7 +56,10 @@ async function refresh() {
 async function getBundle({ force = false } = {}) {
   // A hosted server runs for weeks: the in-memory copy has to expire too, not only the file.
   if (mem && !force && Date.now() - memAt < (mem.stale ? STALE_RETRY_MS : defaults.bundleCacheMs)) return mem;
+  // A saved copy is used straight away; if it is old, a fresh one is fetched behind it. A wrong one is also
+  // caught by the client, which asks again with force when HouseSigma rejects a request.
   let rec = force ? null : loadCache();
+  if (rec && Date.now() - Date.parse(rec.fetched_at) > defaults.bundleCacheMs) setImmediate(() => getBundle({ force: true }).catch(() => {}));
   let source = 'cache';
   if (!rec) {
     try { rec = await refresh(); source = 'live'; }
