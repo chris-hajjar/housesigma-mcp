@@ -4,7 +4,7 @@
 const { post, HsError } = require('../hs/client');
 const { authProvider, anonymousAuth } = require('../hs/session');
 const { writeCsv } = require('../csv');
-const { makeLink } = require('../hs/remote_login');
+const { uid } = require('../context');
 
 /** Recursively drop null / undefined / '' values so results stay short. Keeps empty arrays (they mean "none"). */
 function compact(v) {
@@ -37,9 +37,8 @@ async function withApi(fn) {
   catch (e) {
     if (process.env.HS_ALLOW_ANON === '1') provider = anonProvider;
     else {
-      const link = makeLink();
-      return jsonError(link
-        ? { error: 'Not signed in to HouseSigma.', link, tell_user: 'Open this link (good for 15 minutes), sign in on HouseSigma, then tap the "Send to MCP" bookmark. Then try again.' }
+      return jsonError(uid()
+        ? { error: 'Your HouseSigma sign-in has ended.', tell_user: 'Reconnect the HouseSigma connector and sign in again.' }
         : { error: 'Not signed in to HouseSigma. Run the login tool first.' });
     }
   }

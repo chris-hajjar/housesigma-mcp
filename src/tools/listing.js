@@ -7,6 +7,7 @@ const { paths, defaults } = require('../config');
 const { listings } = require('../store');
 const { withApi, normRow, listingUrl, num, clean, maybeCsv, fetchBasic, fetchBasicMany } = require('./util');
 const { isOutage } = require('../hs/client');
+const { uid } = require('../context');
 
 function parseId(id) {
   const s = String(id).trim();
@@ -146,7 +147,8 @@ function register(server) {
     const d = await api.post('/listing/info/photos', { id_listing: id });
     const urls = d.picture?.photo_list || [];
     const out = { id, address: d.address, photos: urls.length, virtual_tour: d.picture?.virtual_tour || null, urls };
-    if (p.download) {
+    if (p.download && uid()) out.note = 'Downloading to a folder only works when this runs on your own computer. Use the links.';
+    else if (p.download) {
       const dir = p.dir ? path.resolve(p.dir) : path.join(paths.photos, id);
       fs.mkdirSync(dir, { recursive: true });
       const files = [];

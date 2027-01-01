@@ -35,7 +35,7 @@ function buildServer() {
     icons: [{ src: `data:image/svg+xml;base64,${Buffer.from(ICON_SVG).toString('base64')}`, mimeType: 'image/svg+xml' }],
   }, {
     instructions:
-      'HouseSigma for one person\'s own account. If a tool says not signed in, run login. ' +
+      'HouseSigma for the signed-in person\'s own account. If a tool says the sign-in ended, tell them to reconnect the connector. ' +
       'search_listings finds rentals by default (mode sale / sold / leased for others). get_listing gives history and facts for one listing. ' +
       'Add csv:true to any list tool to also get a CSV file. Keep calls modest: this is a personal account, not a crawler.',
   });

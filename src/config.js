@@ -2,27 +2,36 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
+const { uid } = require('./context');
 
 const ROOT = path.resolve(__dirname, '..');
 const DATA_DIR = process.env.HS_DATA_DIR ? path.resolve(process.env.HS_DATA_DIR) : path.join(ROOT, 'data');
 
+const userDir = id => (id ? path.join(DATA_DIR, 'users', id) : DATA_DIR);
+const mine = (...p) => path.join(userDir(uid()), ...p);
+
+// The getters are private to the signed-in user when hosted; the rest is shared by the whole server.
 const paths = {
   root: ROOT,
   data: DATA_DIR,
-  session: path.join(DATA_DIR, 'session.json'),
   bundle: path.join(DATA_DIR, 'bundle.json'),
-  chromeProfile: path.join(DATA_DIR, 'chrome-profile'),
-  listings: path.join(DATA_DIR, 'listings'),
-  searches: path.join(DATA_DIR, 'searches.json'),
-  snapshots: path.join(DATA_DIR, 'snapshots'),
-  exports: process.env.HS_EXPORT_DIR ? path.resolve(process.env.HS_EXPORT_DIR) : path.join(DATA_DIR, 'exports'),
-  photos: path.join(DATA_DIR, 'photos'),
   filters: path.join(DATA_DIR, 'filters.json'),
+  chromeProfile: path.join(DATA_DIR, 'chrome-profile'),
+  get session() { return mine('session.json'); },
+  get searches() { return mine('searches.json'); },
+  get pulls() { return mine('pulls.json'); },
+  get listings() { return mine('listings'); },
+  get snapshots() { return mine('snapshots'); },
+  get photos() { return mine('photos'); },
+  get exports() { return !uid() && process.env.HS_EXPORT_DIR ? path.resolve(process.env.HS_EXPORT_DIR) : mine('exports'); },
 };
 
-for (const p of [paths.data, paths.listings, paths.snapshots, paths.exports, paths.photos]) {
-  fs.mkdirSync(p, { recursive: true });
+/** Create the folders for a user ('' = local). */
+function ensureDirs(id = '') {
+  for (const d of ['', 'listings', 'snapshots', 'exports', 'photos']) fs.mkdirSync(path.join(userDir(id), d), { recursive: true, mode: 0o700 });
+  if (!id) fs.mkdirSync(paths.exports, { recursive: true });
 }
+ensureDirs();
 
 const defaults = {
   province: (process.env.HS_PROVINCE || 'ON').toUpperCase(),
@@ -60,4 +69,4 @@ const defaults = {
   loginTimeoutMs: 5 * 60 * 1000,
 };
 
-module.exports = { paths, defaults };
+module.exports = { paths, defaults, userDir, ensureDirs };

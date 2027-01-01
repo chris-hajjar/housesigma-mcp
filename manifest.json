@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "housesigma-mcp",
   "display_name": "HouseSigma",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Search HouseSigma rentals and sales, pull listing detail, history, photos, comparables and market stats, read your watchlists, track searches for changes, export CSVs — all from Claude, on your own account.",
   "long_description": "Personal MCP server over HouseSigma. Log in once with your Google account in a Chrome window (profile kept locally, token cached); then search by place, map box or one of your watched areas with every filter the app has (rent, sale, sold, leased, de-listed, pre-construction), open any listing for its full history, estimate and facts, grab photos, see nearby comparables and market trends, read your watchlists and saved filters, save named searches and ask what's new since last time, and write any list to CSV with csv:true. A call_api escape hatch reaches any endpoint with signing and encryption handled. Everything (session, cache, exports) lives in the extension's data folder.",
   "author": { "name": "Chris Hajjar" },

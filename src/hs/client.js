@@ -18,6 +18,7 @@ class HsError extends Error {
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('../config');
+const { uid, perUser } = require('../context');
 const GUARD = path.join(paths.data, 'guard.json');
 const rand = ([a, b]) => a + Math.random() * (b - a);
 const today = () => new Date().toLocaleDateString('en-CA');
@@ -28,23 +29,25 @@ function checkGuard() {
   const g = readGuard();
   if (g.tripped) throw new HsError(`Paused: HouseSigma pushed back (${g.tripped.reason}, ${g.tripped.at}). Wait a day, then delete data/guard.json to resume.`, { code: CODES.HTTP_ERROR });
   const cap = Number(process.env.HS_DAILY_CAP) || defaults.dailyCap;
-  if (g.day !== today()) { g.day = today(); g.count = 0; }
-  if (g.count >= cap) throw new HsError(`Daily limit of ${cap} HouseSigma requests reached. It resets tomorrow.`, { code: CODES.HTTP_ERROR });
-  g.count = (g.count || 0) + 1; writeGuard(g);
+  const who = uid() || 'local';
+  if (g.day !== today() || !g.counts) { g.day = today(); g.counts = {}; }
+  if ((g.counts[who] || 0) >= cap) throw new HsError(`Daily limit of ${cap} HouseSigma requests reached. It resets tomorrow.`, { code: CODES.HTTP_ERROR });
+  g.counts[who] = (g.counts[who] || 0) + 1; writeGuard(g);
 }
 
-let chain = Promise.resolve();
-let lastAt = 0, sinceBreak = 0, nextBreak = rand(defaults.breakEvery);
+// Pacing is per account, so one person's long pull doesn't hold up everyone else.
+const pace = perUser(() => ({ chain: Promise.resolve(), lastAt: 0, sinceBreak: 0, nextBreak: rand(defaults.breakEvery), renewedAt: 0 }));
 function serialize(fn) {
-  const run = chain.then(async () => {
+  const q = pace();
+  const run = q.chain.then(async () => {
     checkGuard();
-    if (++sinceBreak >= nextBreak) { sinceBreak = 0; nextBreak = rand(defaults.breakEvery); await new Promise(r => setTimeout(r, rand(defaults.breakMs))); }
+    if (++q.sinceBreak >= q.nextBreak) { q.sinceBreak = 0; q.nextBreak = rand(defaults.breakEvery); await new Promise(r => setTimeout(r, rand(defaults.breakMs))); }
     const gap = Math.max(defaults.minSpacingMs, rand(defaults.spacingMs));
-    const wait = gap - (Date.now() - lastAt);
+    const wait = gap - (Date.now() - q.lastAt);
     if (wait > 0) await new Promise(r => setTimeout(r, wait));
-    try { return await fn(); } finally { lastAt = Date.now(); }
+    try { return await fn(); } finally { q.lastAt = Date.now(); }
   });
-  chain = run.catch(() => {});
+  q.chain = run.catch(() => {});
   return run;
 }
 
@@ -54,7 +57,7 @@ function headers(auth, bundle, extra = {}) {
     Accept: 'application/json, text/plain, */*',
     'HS-Client-Type': defaults.clientType,
     'HS-Client-Version': bundle.clientVersion,
-    'User-Agent': defaults.userAgent,
+    'User-Agent': auth?.ua || defaults.userAgent,
     Origin: 'https://housesigma.com',
     Referer: 'https://housesigma.com/',
     ...extra,
@@ -110,7 +113,6 @@ async function rawPost(path, body = {}, auth = null) {
 // Encrypted endpoints answer a bare "Server error" (not 940) when our key or app version is out of date.
 // Renew both and retry once, at most every 10 minutes so a real outage is not hammered.
 const RENEW_COOLDOWN_MS = 10 * 60 * 1000;
-let renewedAt = 0;
 const isServerError = env => env.error?.code === CODES.SERVER_ERROR || /server error/i.test(env.error?.message || '');
 async function usesEncryption(path, auth) {
   return auth?.secret?.is_encrypted === 1 && (await getBundle()).encryptPaths.includes(path);
@@ -129,8 +131,8 @@ async function post(path, body, authProvider, { retry = true } = {}) {
       if (code === CODES.SECRET_KEY_INVALID && retry && authProvider?.refreshSecret) {
         await authProvider.refreshSecret();
         env = await rawPost(path, body, await authProvider.get());
-      } else if (retry && authProvider?.refreshSecret && isServerError(env) && Date.now() - renewedAt > RENEW_COOLDOWN_MS && await usesEncryption(path, auth)) {
-        renewedAt = Date.now();
+      } else if (retry && authProvider?.refreshSecret && isServerError(env) && Date.now() - pace().renewedAt > RENEW_COOLDOWN_MS && await usesEncryption(path, auth)) {
+        pace().renewedAt = Date.now();
         await getBundle({ force: true });
         await authProvider.refreshSecret();
         env = await rawPost(path, body, await authProvider.get());
