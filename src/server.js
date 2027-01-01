@@ -1,14 +1,16 @@
 // server.js — builds the HouseSigma McpServer. Transport-agnostic: bin/stdio.js and bin/http.js mount it.
 //
-// 14 tools:
+// 17 tools:
 //   login            session (Gmail via your Chrome, persistent profile), or pasted token
 //   suggest_places   place typeahead -> ids + coordinates
 //   search_listings  map search: rent / sale / sold / leased / delisted / precon, every app filter, csv:true
 //   lookup_filters   filter vocabulary
 //   get_listing      detail + listing history + estimate + facts (+ rooms, schools, stats, photos, popularity)
+//   get_listings     short rows for up to 30 ids
 //   get_photos       photo URLs, optional download
 //   get_comparables  nearby rent / sale / sold with chart
 //   market_stats     trend / rent_ratio / price_growth / demographic
+//   listing_trend    leased / sold per month for any search filters
 //   my_saved         watchlists, watched, polygons, saved filters, recent, notes
 //   update_watchlist watch / unwatch / add_to_list / remove_from_list / note (your own account)
 //   track_search     save / list / delete named searches (local)
@@ -34,8 +36,8 @@ function buildServer() {
     icons: [{ src: `data:image/svg+xml;base64,${Buffer.from(ICON_SVG).toString('base64')}`, mimeType: 'image/svg+xml' }],
   }, {
     instructions:
-      'HouseSigma for one person\'s own account. If a tool says not signed in, run login. ' +
-      'search_listings finds rentals by default (mode sale / sold / leased for others). get_listing gives history and facts for one listing. ' +
+      'HouseSigma for the signed-in person\'s own account. If a tool says the sign-in ended, tell them to reconnect the connector. ' +
+      'search_listings finds rentals by default (mode sale / sold / leased for others). Compare several listings with get_listings detail:true rather than repeated get_listing calls. To spot features, pass tags to search_listings. For seasonality or volume over time use listing_trend. ' +
       'Add csv:true to any list tool to also get a CSV file. Keep calls modest: this is a personal account, not a crawler.',
   });
 

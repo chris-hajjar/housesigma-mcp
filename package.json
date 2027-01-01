@@ -1,12 +1,13 @@
 {
   "name": "housesigma-mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Personal MCP server over HouseSigma: rentals and sales search, listing detail and history, photos, comparables, market stats, your watchlists, tracked-search diffs, CSV exports.",
   "main": "src/server.js",
   "bin": { "housesigma-mcp": "bin/stdio.js" },
   "scripts": {
     "start": "node bin/http.js",
     "stdio": "node bin/stdio.js",
+    "test": "node --test --test-force-exit test/vault.js test/offline.js test/hosted.js test/tools.js",
     "test:live": "node test/live.js",
     "pack": "npx --yes @anthropic-ai/mcpb@latest pack"
   },

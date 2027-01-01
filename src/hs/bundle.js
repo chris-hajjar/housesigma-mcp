@@ -4,12 +4,13 @@
 const fs = require('fs');
 const { paths, defaults } = require('../config');
 
-let mem = null;
+let mem = null, memAt = 0;
+const STALE_RETRY_MS = 10 * 60 * 1000; // after a failed refresh, try again this often
 
 function loadCache() {
   try {
     const j = JSON.parse(fs.readFileSync(paths.bundle, 'utf8'));
-    if (j && j.fetched_at && Date.now() - Date.parse(j.fetched_at) < defaults.bundleCacheMs) return j;
+    if (j?.clientVersion && j.apiSalt) return j;
   } catch { /* none */ }
   return null;
 }
@@ -43,7 +44,10 @@ async function refresh() {
   const home = await fetchText(`${defaults.base.replace('/bkv2', '')}/on/`);
   const m = home.match(/src="(\/assets\/index\.[a-z0-9]+\.js)"/);
   if (!m) throw new Error('index bundle not found on homepage');
-  const js = await fetchText(`https://housesigma.com${m[1]}`);
+  let js = await fetchText(`https://housesigma.com${m[1]}`);
+  // The index file can be a small loader that imports the real app: import("./main.<hash>.js").
+  const next = !/HS-Client-Version/.test(js) && js.match(/import\("\.\/([\w.-]+\.js)"\)/);
+  if (next) js = await fetchText(`https://housesigma.com/assets/${next[1]}`);
   const parsed = parseBundle(js);
   if (!parsed.clientVersion || !parsed.apiSalt) throw new Error('bundle parse failed (version/salt)');
   const rec = { ...parsed, bundle_path: m[1], fetched_at: new Date().toISOString() };
@@ -53,13 +57,18 @@ async function refresh() {
 
 /** Returns { clientVersion, apiSalt, signPaths, encryptPaths, rsaPublicKeyPem, stale:boolean, source }. */
 async function getBundle({ force = false } = {}) {
-  if (mem && !force) return mem;
+  // A hosted server runs for weeks: the in-memory copy has to expire too, not only the file.
+  if (mem && !force && Date.now() - memAt < (mem.stale ? STALE_RETRY_MS : defaults.bundleCacheMs)) return mem;
+  // A saved copy is used straight away; if it is old, a fresh one is fetched behind it. A wrong one is also
+  // caught by the client, which asks again with force when HouseSigma rejects a request.
   let rec = force ? null : loadCache();
+  if (rec && Date.now() - Date.parse(rec.fetched_at) > defaults.bundleCacheMs) setImmediate(() => getBundle({ force: true }).catch(() => {}));
   let source = 'cache';
   if (!rec) {
     try { rec = await refresh(); source = 'live'; }
     catch (e) {
-      console.error(`⚠ bundle refresh failed (${e.message}); using captured defaults`);
+      console.error(`⚠ bundle refresh failed (${e.message}); using ${mem ? 'the previous values' : 'captured defaults'}`);
+      if (mem) { mem = { ...mem, stale: true }; memAt = Date.now(); return mem; }
       rec = null;
     }
   }
@@ -78,6 +87,7 @@ async function getBundle({ force = false } = {}) {
     source: rec ? source : 'defaults',
     fetched_at: rec?.fetched_at || null,
   };
+  memAt = Date.now();
   return mem;
 }
 

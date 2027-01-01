@@ -12,19 +12,23 @@
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('./config');
+const { uid } = require('./context');
 const { toCsv } = require('./csv');
+const { fileRef } = require('./files');
 const { normRow, passesFilters } = require('./tools/util');
 const { readJson, writeJson } = require('./store');
 
 const CAP = 4000;         // list endpoint's hard ceiling per box
 const PAGE = 20;
 const PREVIEW = 30;
+const PULL_GAP_MS = 900;
 const MIN_SPAN = 0.0015;  // ~150 m
-const PULLS_FILE = path.join(paths.data, 'pulls.json');
-const jobs = {};
+const jobs = {};                      // `${uid}/${pull id}` -> job
+const key = id => `${uid()}/${id}`;
+const mine = () => Object.values(jobs).filter(j => j.uid === uid());
 
-function loadAll() { return readJson(PULLS_FILE, {}); }
-function persist(job) { const all = loadAll(); all[job.id] = summary(job); writeJson(PULLS_FILE, all); }
+function loadAll() { return readJson(paths.pulls, {}); }
+function persist(job) { const all = loadAll(); all[job.id] = summary(job); writeJson(paths.pulls, all); }
 
 function summary(j) {
   const elapsed = ((j.finished ? Date.parse(j.finished) : Date.now()) - Date.parse(j.started)) / 1000;
@@ -36,7 +40,7 @@ function summary(j) {
     tiles_done: j.tilesDone, tiles_pending: j.tiles.length, dense_buildings: j.dense, requests: j.requests,
     started: j.started, finished: j.finished || undefined, elapsed_s: Math.round(elapsed),
     eta_s: j.status === 'running' ? Math.round(remainingRows / PREVIEW * (j.avgMs || 600) / 1000 + j.tiles.length * (j.avgMs || 600) / 1000) : undefined,
-    csv: j.csv, error: j.error || undefined,
+    csv: fileRef(j.csv), error: j.error || undefined,
   };
 }
 
@@ -51,6 +55,7 @@ function zoomFor(b) {
 }
 
 async function timed(job, fn) {
+  await new Promise(r => setTimeout(r, PULL_GAP_MS)); // pulls are background work: leave room for questions
   const t0 = Date.now();
   try { return await retryOnce(fn); } finally { const ms = Date.now() - t0; job.requests++; job.avgMs = job.avgMs ? job.avgMs * 0.8 + ms * 0.2 : ms; }
 }
@@ -129,26 +134,26 @@ async function run(job, api, buildBody, filters) {
 
 /** Start a background pull. Returns the job summary immediately. */
 async function startPull({ api, query, bounds, area, buildBody, filters, columns }) {
-  if (Object.values(jobs).some(j => j.status === 'running')) throw new Error('A pull is already running. Check it with the pulls tool, or cancel it first.');
+  if (mine().some(j => j.status === 'running')) throw new Error('A pull is already running. Check it with the pulls tool, or cancel it first.');
   const id = new Date().toISOString().slice(2, 16).replace(/[-:T]/g, '') + '-' + String(query.where || query.polygon_id || 'box').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);
   const csv = path.join(paths.exports, `pull-${id}.csv`);
-  const job = { id, status: 'running', area, mode: query.mode || 'rent', query, tiles: [bounds], tilesDone: 0, dense: 0, ids: new Set(), written: new Set(), rows: 0, expected: null, requests: 0, avgMs: 0, started: new Date().toISOString(), csv, columns };
+  const job = { id, uid: uid(), status: 'running', area, mode: query.mode || 'rent', query, tiles: [bounds], tilesDone: 0, dense: 0, ids: new Set(), written: new Set(), rows: 0, expected: null, requests: 0, avgMs: 0, started: new Date().toISOString(), csv, columns };
   job.expected = await expectedCount(api, buildBody(query, bounds, filters));
-  jobs[id] = job;
+  jobs[key(id)] = job;
   persist(job);
   run(job, api, buildBody, filters); // background
   return summary(job);
 }
 
 function status(id) {
-  if (id) { const j = jobs[id]; if (j) return summary(j); return loadAll()[id] || null; }
-  const live = Object.values(jobs).map(summary);
-  const saved = Object.values(loadAll()).filter(s => !jobs[s.id]);
+  if (id) { const j = jobs[key(id)]; if (j) return summary(j); return loadAll()[id] || null; }
+  const live = mine().map(summary);
+  const saved = Object.values(loadAll()).filter(s => !jobs[key(s.id)]);
   return live.concat(saved).sort((a, b) => (b.started || '').localeCompare(a.started || ''));
 }
 
 function cancel(id) {
-  const j = jobs[id];
+  const j = jobs[key(id)];
   if (!j) return null;
   if (j.status === 'running') { j.status = 'cancelled'; j.finished = new Date().toISOString(); persist(j); }
   return summary(j);
