@@ -258,7 +258,13 @@ ${id ? `<form method="post" action="/login">
 <button class="btn" type="submit">Sign in</button>
 </form>
 <p class="note">Independent tool, not made by HouseSigma. Your password is passed to HouseSigma to sign you in and is never stored here.</p>
-<p class="note">Sign in to HouseSigma with Google? Set a HouseSigma password first (Forgot password), then use it here with the same email.</p>` : ''}`);
+<details open><summary>I sign in to HouseSigma with Google</summary>
+<ol>
+<li>Open <a href="https://housesigma.com/on/">housesigma.com</a>, choose <b>Log in</b>, then <b>Forgot Password</b>, and set a password using your Google email. You only do this once.</li>
+<li>Come back here and sign in with that same email and your new password.</li>
+</ol>
+<p class="note">Google sign-in still works on HouseSigma itself — a password is just how an outside tool like this one can sign in.</p>
+</details>` : ''}`);
 }
 
 module.exports = { createAuth };
