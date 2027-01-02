@@ -106,6 +106,7 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
 
     // Show the sign-in page. The OAuth details stay server-side under a one-time id, so the form can't be tampered with.
     async authorize(client, params, res) {
+      console.error(`[oauth] authorize client=${client.client_id} name=${client.client_name || '?'} redirect=${params.redirectUri}`);
       if (!allowedRedirect(params.redirectUri)) {
         return res.status(400).type('html').send(page('Can’t connect', '<p class="err">This app’s return address isn’t allowed, so sign-in is blocked. If this is your own client, add its host with HS_REDIRECT_HOSTS.</p>'));
       }
@@ -121,6 +122,7 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
     },
 
     async exchangeAuthorizationCode(client, code, _verifier, redirectUri) {
+      console.error(`[oauth] token exchange reached: client=${client.client_id} redirect=${redirectUri || '?'}`);
       const c = codes.get(code);
       codes.delete(code); // single use
       if (!c || c.clientId !== client.client_id || c.exp < Date.now()) throw new InvalidGrantError('Invalid or expired authorization code');
@@ -208,6 +210,8 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
       if (!login || !pass) throw new Error('Enter your HouseSigma email and password.');
       const { token, chk } = await passwordSignIn({ login, pass });
       const to = finish(id, { token, chk, source: 'password' });
+      let rhost = '?'; try { rhost = new URL(to).host; } catch { /* ignore */ }
+      console.error(`[oauth] login ok client=${p.clientId}; issued code, redirecting to ${rhost}`);
       fails.delete(ip); fails.delete(lkey);
       res.redirect(302, to);
     } catch (e) {

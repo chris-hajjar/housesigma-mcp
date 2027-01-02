@@ -46,7 +46,8 @@ app.use((_req, res, next) => { // sign-in pages must not be framed, cached, or l
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    // No Content-Security-Policy here: a strict one can interfere with in-app webview OAuth handoff. The
+    // sign-in page carries no scripts, so CSP added little. Revisit with a scoped policy if needed.
   });
   next();
 });
