@@ -45,9 +45,6 @@ function allowedRedirect(uri) {
   return REDIRECT_HOSTS.some(d => h === d || h.endsWith('.' + d));
 }
 
-// Our own address, to reject cross-site form posts to /login.
-const SELF_ORIGIN = String(process.env.PUBLIC_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '')).replace(/\/+$/, '');
-
 const rand = (n = 32) => crypto.randomBytes(n).toString('base64url');
 const hash = s => crypto.createHash('sha256').update(s).digest('hex');
 const now = () => Math.floor(Date.now() / 1000);
@@ -191,13 +188,8 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
   // POST /login — the sign-in form submits here.
   async function loginHandler(req, res) {
     res.setHeader('Cache-Control', 'no-store');
-    // A cross-site page must not post this form on someone's behalf. Embedded browsers (in-app webviews)
-    // often send Origin: null or no Origin at all, which is fine — the one-time pending id below is the real
-    // CSRF guard. Only a genuine, different web origin is refused.
-    const origin = req.headers.origin;
-    if (SELF_ORIGIN && origin && origin !== 'null' && /^https?:\/\//i.test(origin) && origin !== SELF_ORIGIN) {
-      return res.status(403).type('html').send(loginPage({ error: 'This sign-in came from the wrong place. Start again from your app.' }));
-    }
+    // CSRF is covered by the one-time pending `id` below: an attacker can't obtain a live one to forge a
+    // cross-site post. No Origin check — in-app browsers send inconsistent Origins and it only blocks real users.
     const ip = req.ip || 'unknown';
     const f = fails.get(ip);
     if (f && f.n >= FAIL_LIMIT && f.until > Date.now()) {
