@@ -222,8 +222,13 @@ async function passwordSignIn({ login, pass }) {
     : { phonenumber: digits.length === 11 && digits[0] === '1' ? digits.slice(1) : digits, countrycode: '1' };
   const env = await rawPost('/auth/user/signin', { ...who, pass, login_type: 'normal', token }, { token });
   if (!env.status) throw Object.assign(new Error(env.error?.message || 'HouseSigma did not accept that sign-in.'), { rejected: true });
-  const chk = await checkBound(token, { tries: 4, delayMs: 800 });
-  if (!chk?.valid || !chk.bound) throw new Error('HouseSigma accepted the sign-in but did not open a session. Try again.');
+  // The password is right at this point; HouseSigma just needs a moment to attach the session across its API
+  // servers. Poll patiently (~12s) so one Sign in tap is enough instead of making the user try again.
+  const chk = await checkBound(token, { tries: 12, delayMs: 1000 });
+  if (!chk?.valid || !chk.bound) {
+    console.error(`signin bound-check gave up: valid=${chk?.valid} bound=${chk?.bound} server=${chk?.server || '?'}`);
+    throw new Error('HouseSigma accepted your password but was slow to open the session. Tap Sign in once more.');
+  }
   return { token, chk };
 }
 
