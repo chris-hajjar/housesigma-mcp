@@ -101,6 +101,11 @@ test('sessions are sealed on disk, and an unapproved return address is refused',
   const body = await (await fetch(`${BASE}/authorize?${q}`, { redirect: 'manual' })).text();
   assert.match(body, /isn.t allowed|Can.t connect/);
 });
+test('an embedded browser (Origin: null) can sign in; a real foreign site cannot', async () => {
+  const post = (id, origin) => fetch(`${BASE}/login`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', origin }, body: new URLSearchParams({ id, login: 'ann@x.ca', password: 'pw-ann' }) });
+  assert.equal((await post((await begin()).id, 'https://evil.example')).status, 403);
+  assert.equal((await post((await begin()).id, 'null')).status, 302);
+});
 test('the fixed token acts as its account only', async () => {
   assert.match(JSON.stringify(await tool('static-token', 'my_saved', { kind: 'notes' })), /note of bob/);
   assert.equal((await tool('wrong', 'login')).http, 401);

@@ -191,9 +191,11 @@ function createAuth({ allowed = '', bearer, bearerAccount }) {
   // POST /login — the sign-in form submits here.
   async function loginHandler(req, res) {
     res.setHeader('Cache-Control', 'no-store');
-    // A cross-site page must not be able to post this form on someone's behalf.
+    // A cross-site page must not post this form on someone's behalf. Embedded browsers (in-app webviews)
+    // often send Origin: null or no Origin at all, which is fine — the one-time pending id below is the real
+    // CSRF guard. Only a genuine, different web origin is refused.
     const origin = req.headers.origin;
-    if (SELF_ORIGIN && origin && origin !== SELF_ORIGIN) {
+    if (SELF_ORIGIN && origin && origin !== 'null' && /^https?:\/\//i.test(origin) && origin !== SELF_ORIGIN) {
       return res.status(403).type('html').send(loginPage({ error: 'This sign-in came from the wrong place. Start again from your app.' }));
     }
     const ip = req.ip || 'unknown';
